@@ -146,7 +146,7 @@ fun TransitMap(
 private fun tuneBaseMapContrast(style: Style, dark: Boolean, colors: ColorScheme) {
     val background = colors.surface
     fun tone(color: Color, alpha: Float) = color.copy(alpha = alpha).compositeOver(background)
-    val building = tone(colors.surfaceContainerHigh, if (dark) 0.92f else 0.96f)
+    val building = tone(colors.surfaceContainerHigh, if (dark) 0.96f else 0.96f)
     val outline = tone(colors.outlineVariant, if (dark) 0.68f else 0.82f)
     // Keep the base map quieter than route lines. Dynamic phone colors only lightly tint roads
     // in dark mode, where a saturated primary otherwise competes with dark route colors.

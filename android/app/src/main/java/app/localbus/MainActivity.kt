@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -110,6 +111,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -146,21 +148,24 @@ private fun TransportApp(viewModel: TransitViewModel = viewModel()) {
     var panel by remember { mutableStateOf<Panel?>(null) }
     var displayedVehicle by remember { mutableStateOf<Vehicle?>(null) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
+    val sheetScope = rememberCoroutineScope()
     LaunchedEffect(state.selectedVehicle) {
         state.selectedVehicle?.let { displayedVehicle = it }
     }
 
     Box(Modifier.fillMaxSize()) {
         TransitMap(state, viewModel::selectStop, viewModel::selectVehicle)
-        Column(Modifier.statusBarsPadding().padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Column(Modifier.statusBarsPadding().padding(vertical = 8.dp)) {
             if (state.favorites.isNotEmpty()) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Spacer(Modifier.width(16.dp))
                     val allFavoritesActive = state.favorites.isNotEmpty() && state.selectedRoutes.isNotEmpty() && state.favorites.all(state.selectedRoutes::contains)
                     FavoritePill("Favorites", all = true, active = allFavoritesActive) { viewModel.applyFavoriteRoutes() }
                     state.favorites.forEach { id ->
                         val label = state.snapshot.routes.firstOrNull { it.id == id }?.shortName ?: id.toString()
                         FavoritePill(label, active = id in state.selectedRoutes) { viewModel.toggleFavoriteRouteVisibility(id) }
                     }
+                    Spacer(Modifier.width(16.dp))
                 }
             }
         }
@@ -175,23 +180,38 @@ private fun TransportApp(viewModel: TransitViewModel = viewModel()) {
                 VehicleCard(vehicle, routeLabel, onClose = { viewModel.selectVehicle(null) })
             }
         }
-        UpdateControl(
-            state = state,
-            onRefresh = viewModel::refreshVehicles,
-            modifier = Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 16.dp, bottom = 80.dp),
-        )
+        val statusModifier = Modifier
+            .align(Alignment.BottomEnd)
+            .navigationBarsPadding()
+            .padding(end = 16.dp, bottom = 80.dp)
+        if (DEBUG_MODE) {
+            UpdateControl(
+                state = state,
+                onRefresh = viewModel::refreshVehicles,
+                modifier = statusModifier,
+            )
+        }
+        state.error?.let { error ->
+            ErrorNotice(error = error, modifier = statusModifier)
+        }
         Row(Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             FloatingAction(icon = Icons.Filled.Map, label = "Map", active = true) { panel = null; viewModel.resetMap() }
             FloatingAction(icon = Icons.Outlined.FilterList, label = "Routes") { panel = Panel.ROUTES }
-            FloatingAction(icon = Icons.Outlined.Favorite, label = "Favorites") { panel = Panel.FAVORITES }
         }
     }
     when {
         state.selectedStop != null -> ModalBottomSheet(onDismissRequest = { viewModel.selectStop(null) }, sheetState = sheetState) { StopSheet(state, viewModel) }
-        panel != null -> ModalBottomSheet(onDismissRequest = { panel = null }, sheetState = sheetState) {
+        panel != null -> ModalBottomSheet(
+            onDismissRequest = { panel = null },
+            sheetState = sheetState,
+            modifier = Modifier.imePadding(),
+        ) {
             when (panel) {
-                Panel.ROUTES -> RoutesSheet(state, viewModel, false)
-                Panel.FAVORITES -> RoutesSheet(state, viewModel, true)
+                Panel.ROUTES -> RoutesSheet(
+                    state = state,
+                    viewModel = viewModel,
+                    onSearchFocus = { sheetScope.launch { sheetState.expand() } },
+                )
                 null -> Unit
             }
         }
@@ -208,9 +228,9 @@ private fun UpdateControl(state: TransitUiState, onRefresh: () -> Unit, modifier
     ) {
         Row(Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
-                state.error ?: lastUpdatedText(state),
+                lastUpdatedText(state),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (state.error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -222,7 +242,26 @@ private fun UpdateControl(state: TransitUiState, onRefresh: () -> Unit, modifier
     }
 }
 
-private enum class Panel { ROUTES, FAVORITES }
+@Composable
+private fun ErrorNotice(error: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.96f),
+        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+        tonalElevation = 3.dp,
+    ) {
+        Text(
+            text = error,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private enum class Panel { ROUTES }
 
 @Composable
 private fun FavoritePill(label: String, all: Boolean = false, active: Boolean = false, onClick: () -> Unit) {
@@ -250,18 +289,31 @@ private fun FloatingAction(icon: androidx.compose.ui.graphics.vector.ImageVector
 }
 
 @Composable
-private fun RoutesSheet(state: TransitUiState, viewModel: TransitViewModel, favoritesOnly: Boolean) {
+private fun RoutesSheet(
+    state: TransitUiState,
+    viewModel: TransitViewModel,
+    onSearchFocus: () -> Unit,
+) {
     var query by remember { mutableStateOf("") }
+    var favoritesOnly by remember { mutableStateOf(false) }
     val visibleRoutes = state.snapshot.routes.filter { route ->
         (!favoritesOnly || route.id in state.favorites) && (query.isBlank() || route.shortName.contains(query, true) || route.longName.contains(query, true))
     }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f).imePadding().padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
-        Text(if (favoritesOnly) "Favorite routes" else "Routes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+    Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f).padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
+        Text("Routes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(if (state.selectedRoutes.isEmpty()) "All routes are visible" else "${state.selectedRoutes.size} selected", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+        RoutesTabs(
+            favoritesOnly = favoritesOnly,
+            onAllRoutes = { favoritesOnly = false },
+            onFavorites = { favoritesOnly = true },
+        )
         TextField(
             value = query,
             onValueChange = { query = it },
-            modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 14.dp)
+                .onFocusChanged { if (it.isFocused) onSearchFocus() },
             placeholder = { Text("Search routes") },
             leadingIcon = { Icon(Icons.Outlined.Search, null) },
             singleLine = true,
@@ -283,6 +335,45 @@ private fun RoutesSheet(state: TransitUiState, viewModel: TransitViewModel, favo
             items(visibleRoutes, key = { it.id }) { route -> RouteItem(route, route.id in state.selectedRoutes || state.selectedRoutes.isEmpty(), route.id in state.favorites, { viewModel.toggleRoute(route.id) }, { viewModel.toggleFavorite(route.id) }) }
             if (visibleRoutes.isEmpty()) item { Text("No matching routes.", Modifier.padding(20.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         }
+    }
+}
+
+@Composable
+private fun RoutesTabs(
+    favoritesOnly: Boolean,
+    onAllRoutes: () -> Unit,
+    onFavorites: () -> Unit,
+) {
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+            Row(Modifier.padding(4.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                RouteTabSegment("All routes", !favoritesOnly, onAllRoutes, Modifier.weight(1f))
+                RouteTabSegment("Favorites", favoritesOnly, onFavorites, Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+private fun RouteTabSegment(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier,
+        shape = MaterialTheme.shapes.medium,
+        color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+        contentColor = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        tonalElevation = if (selected) 1.dp else 0.dp,
+    ) {
+        Text(label, modifier = Modifier.padding(vertical = 10.dp), textAlign = androidx.compose.ui.text.style.TextAlign.Center, style = MaterialTheme.typography.labelLarge)
     }
 }
 
