@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { Button } from "@/components/ui/button";
-import { ChevronLeft, ChevronRight } from "lucide-vue-next";
+import { BusFront, ChevronLeft, ChevronRight, MapPin } from "lucide-vue-next";
+import { readableTextOn } from "@/lib/utils";
 import {
     Tooltip,
     TooltipContent,
@@ -86,6 +87,7 @@ const props = defineProps<{
     showAllRoutes: boolean;
     isRouteSelected: (routeId: number) => boolean;
     getRouteShortName: (routeId: number) => string;
+    getRouteColor?: (routeId: number) => string;
     getStopLocationTypeLabel: (value: number) => string;
     onApplyStopRoutes: () => void;
     onToggleStopRoute: (routeId: number) => void;
@@ -101,6 +103,25 @@ const props = defineProps<{
 
 const safeColor = (hex: string) =>
     props.ensureVisibleColor ? props.ensureVisibleColor(hex) : hex;
+
+const routeChipColor = (routeId: number) =>
+    props.getRouteColor?.(routeId) ?? "#1f2430";
+
+const routeChipStyle = (routeId: number, active: boolean) => {
+    if (!active) return undefined;
+    const bg = routeChipColor(routeId);
+    return { backgroundColor: bg, color: readableTextOn(bg), borderColor: bg };
+};
+
+const arrivalBadgeStyle = (arrival: { routeId: number; routeColor: string | null }) => {
+    const bg = arrival.routeColor
+        ? safeColor(arrival.routeColor.startsWith("#") ? arrival.routeColor : `#${arrival.routeColor}`)
+        : routeChipColor(arrival.routeId);
+    return { backgroundColor: bg, color: readableTextOn(bg) };
+};
+
+const confidenceLevel = (value: "high" | "medium" | "low") =>
+    value === "high" ? 3 : value === "medium" ? 2 : 1;
 
 const chartEl = ref<HTMLDivElement | null>(null);
 const chartScrollEl = ref<HTMLDivElement | null>(null);
@@ -450,20 +471,32 @@ const formatPointLabel = (point: {
 
 const liveArrivalRows = computed(() => props.liveArrivals?.arrivals ?? []);
 
-const formatEta = (seconds: number | null, status: string) => {
-    if (status === "arriving") return "arriving";
+const formatEta = (
+    seconds: number | null,
+    status: string,
+): { value: string; unit: string } | null => {
+    if (status === "arriving") return { value: "Now", unit: "" };
     if (seconds === null) return null;
-    if (seconds < 60) return "<1 min";
+    if (seconds < 60) return { value: "<1", unit: "min" };
     const minutes = Math.max(1, Math.round(seconds / 60));
-    return `${minutes} min`;
+    if (minutes >= 60) {
+        const h = Math.floor(minutes / 60);
+        const m = minutes % 60;
+        return { value: `${h}h${m ? ` ${m}` : ""}`, unit: m ? "min" : "" };
+    }
+    return { value: String(minutes), unit: "min" };
 };
 
 const formatLiveStatus = (status: string) => {
-    if (status === "waiting_at_terminal") return "standing at terminal";
-    if (status === "stopped_on_route") return "stopped";
-    if (status === "moving") return "on the way";
-    if (status === "arriving") return "arriving";
-    return status.replace(/_/g, " ");
+    if (status === "waiting_at_terminal") return "Waiting at terminal";
+    if (status === "arrived_terminal") return "At terminal";
+    if (status === "stopped_on_route") return "Stopped";
+    if (status === "moving") return "On the way";
+    if (status === "arriving") return "Arriving";
+    if (status === "off_route") return "Off route";
+    if (status === "stale") return "Signal lost";
+    const text = status.replace(/_/g, " ");
+    return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
 const formatDistance = (meters: number | null) => {
@@ -480,374 +513,407 @@ const formatFetchedAt = (value: string | null) => {
 
 <template>
     <div>
-        <div class="flex items-center justify-between">
-            <h2 class="text-base font-semibold text-foreground">
+        <!-- Header -->
+        <header class="pr-10">
+            <div
+                class="flex items-center gap-1.5 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase"
+            >
+                <MapPin class="size-3.5" />
+                {{ getStopLocationTypeLabel(stop.location_type) }}
+                <span v-if="stop.stop_code" class="tabular normal-case">· {{ stop.stop_code }}</span>
+            </div>
+            <h2 class="mt-1 text-xl leading-tight font-semibold tracking-tight text-foreground">
                 {{ stop.stop_name }}
             </h2>
-            <span class="text-xs text-muted-foreground">Stop {{ stop.stop_id }}</span>
-        </div>
-        <div class="mt-3 grid grid-cols-2 gap-2 text-xs text-muted-foreground">
-            <div>
-                Lat:
-                <span class="font-semibold text-foreground">
-                    {{ stop.stop_lat.toFixed(5) }}
-                </span>
+            <div
+                class="tabular mt-1 text-xs text-muted-foreground"
+                :title="`${stop.stop_lat.toFixed(5)}, ${stop.stop_lon.toFixed(5)}`"
+            >
+                {{ stopRouteIds.length }} {{ stopRouteIds.length === 1 ? "route" : "routes" }}
+                · {{ tripCount }} scheduled trips
             </div>
-            <div>
-                Lon:
-                <span class="font-semibold text-foreground">
-                    {{ stop.stop_lon.toFixed(5) }}
-                </span>
-            </div>
-            <div>
-                Type:
-                <span class="font-semibold text-foreground">
-                    {{ getStopLocationTypeLabel(stop.location_type) }}
-                </span>
-            </div>
-            <div>
-                Stop code:
-                <span class="font-semibold text-foreground">
-                    {{ stop.stop_code || "N/A" }}
-                </span>
-            </div>
-            <div class="col-span-2">
-                Open routes:
-                <div class="mt-2 flex flex-wrap gap-2">
-                    <Button
-                        size="sm"
-                        :variant="isStopAllActive ? 'default' : 'outline'"
-                        :class="isStopAllActive ? 'bg-primary hover:bg-primary/80 text-primary-foreground' : ''"
-                        @click="onApplyStopRoutes"
-                    >
-                        All
-                    </Button>
-                    <Button
-                        v-for="routeId in stopRouteIds"
-                        :key="routeId"
-                        size="sm"
-                        :variant="
-                            !showAllRoutes && isRouteSelected(routeId)
-                                ? 'default'
-                                : 'outline'
-                        "
-                        :class="!showAllRoutes && isRouteSelected(routeId) ? 'bg-primary hover:bg-primary/80 text-primary-foreground' : ''"
-                        @click="onToggleStopRoute(routeId)"
-                    >
-                        {{ getRouteShortName(routeId) }}
-                    </Button>
-                </div>
-            </div>
-            <div class="col-span-2">
-                Trips observed:
-                <span class="font-semibold text-foreground">
-                    {{ tripCount }}
-                </span>
-            </div>
+        </header>
+
+        <!-- Route chips -->
+        <div v-if="stopRouteIds.length > 0" class="mt-4 flex flex-wrap gap-1.5">
+            <button
+                type="button"
+                class="h-8 rounded-lg border px-3 text-xs font-semibold transition"
+                :class="
+                    isStopAllActive
+                        ? 'border-primary bg-primary text-primary-foreground'
+                        : 'border-border bg-transparent text-muted-foreground hover:text-foreground'
+                "
+                @click="onApplyStopRoutes"
+            >
+                All
+            </button>
+            <button
+                v-for="routeId in stopRouteIds"
+                :key="routeId"
+                type="button"
+                class="flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-bold transition"
+                :class="
+                    !showAllRoutes && isRouteSelected(routeId)
+                        ? ''
+                        : 'border-border bg-transparent text-foreground hover:bg-accent'
+                "
+                :style="routeChipStyle(routeId, !showAllRoutes && isRouteSelected(routeId))"
+                :aria-pressed="!showAllRoutes && isRouteSelected(routeId)"
+                @click="onToggleStopRoute(routeId)"
+            >
+                <span
+                    v-if="!(!showAllRoutes && isRouteSelected(routeId))"
+                    class="size-2 rounded-full"
+                    :style="{ backgroundColor: routeChipColor(routeId) }"
+                />
+                {{ getRouteShortName(routeId) }}
+            </button>
         </div>
 
-        <div class="mt-4">
+        <!-- Live arrivals -->
+        <section class="mt-6">
             <div class="flex items-center justify-between">
-                <div class="text-xs font-semibold text-foreground/70">
-                    Live arrivals
-                </div>
-                <div class="text-[10px] text-muted-foreground">
+                <h3 class="flex items-center gap-2 text-sm font-semibold text-foreground">
+                    <span
+                        class="live-dot"
+                        :class="{ 'is-error': liveArrivalsState === 'error' }"
+                    />
+                    Arriving
+                </h3>
+                <span class="tabular text-[11px] text-muted-foreground">
                     updated {{ formatFetchedAt(liveArrivals?.fetchedAt ?? null) }}
-                </div>
+                </span>
             </div>
-            <div class="mt-2 rounded-lg border border-border bg-primary/[0.04] p-3">
+
+            <div class="mt-2.5">
                 <div
                     v-if="liveArrivalsState === 'loading'"
-                    class="text-[11px] text-muted-foreground"
+                    class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-card"
+                    aria-hidden="true"
                 >
-                    Loading live ETA...
+                    <div v-for="n in 3" :key="n" class="flex items-center gap-3 px-3 py-3">
+                        <div class="size-9 animate-pulse rounded-lg bg-muted" />
+                        <div class="flex-1 space-y-1.5">
+                            <div class="h-3 w-24 animate-pulse rounded bg-muted" />
+                            <div class="h-2.5 w-32 animate-pulse rounded bg-muted" />
+                        </div>
+                        <div class="h-5 w-10 animate-pulse rounded bg-muted" />
+                    </div>
                 </div>
                 <div
                     v-else-if="liveArrivalsState === 'error'"
-                    class="text-[11px] text-destructive"
+                    class="rounded-2xl border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive"
                 >
                     {{ liveArrivalsError }}
                 </div>
                 <div
                     v-else-if="liveArrivalRows.length === 0"
-                    class="text-[11px] text-muted-foreground"
+                    class="flex flex-col items-center gap-2 rounded-2xl border border-dashed border-border px-4 py-6 text-center"
                 >
-                    No live vehicles currently matched to this stop.
+                    <BusFront class="size-5 text-muted-foreground/60" />
+                    <div class="text-xs text-muted-foreground">
+                        No vehicles heading here right now
+                    </div>
                 </div>
-                <div v-else class="space-y-2">
-                    <div
+                <ul
+                    v-else
+                    class="divide-y divide-border overflow-hidden rounded-2xl border border-border bg-card"
+                >
+                    <li
                         v-for="arrival in liveArrivalRows.slice(0, 8)"
                         :key="`${arrival.vehicleId}-${arrival.tripId}`"
-                        class="rounded-md border border-border/70 bg-background/60 p-2"
+                        class="flex items-center gap-3 px-3 py-2.5"
                     >
-                        <div class="flex items-start justify-between gap-3">
-                            <div class="min-w-0">
-                                <div class="flex items-center gap-2">
-                                    <span
-                                        class="h-2.5 w-2.5 rounded-full"
-                                        :style="{
-                                            backgroundColor: safeColor(arrival.routeColor ?? '#111111'),
-                                        }"
-                                    />
-                                    <span class="font-semibold text-foreground">
-                                        {{ arrival.routeShortName ?? arrival.routeId }}
-                                    </span>
-                                    <span class="text-[10px] text-muted-foreground">
-                                        #{{ arrival.vehicleId }}
-                                    </span>
-                                </div>
-                                <div class="mt-1 text-[10px] text-muted-foreground">
-                                    {{ formatLiveStatus(arrival.status) }}
-                                    <span v-if="formatDistance(arrival.distanceMeters)">
-                                        · {{ formatDistance(arrival.distanceMeters) }}
-                                    </span>
-                                </div>
+                        <div
+                            class="grid h-9 min-w-9 shrink-0 place-items-center rounded-lg px-1.5 text-[13px] font-bold tracking-tight"
+                            :style="arrivalBadgeStyle(arrival)"
+                        >
+                            {{ arrival.routeShortName ?? arrival.routeId }}
+                        </div>
+                        <div class="min-w-0 flex-1">
+                            <div class="truncate text-[13px] font-medium text-foreground">
+                                {{ formatLiveStatus(arrival.status) }}
                             </div>
-                            <div class="text-right">
-                                <div
-                                    class="text-sm font-semibold"
-                                    :class="
-                                        arrival.etaSeconds === null
-                                            ? 'text-muted-foreground'
-                                            : 'text-foreground'
-                                    "
-                                >
-                                    {{
-                                        formatEta(
-                                            arrival.etaSeconds,
-                                            arrival.status,
-                                        ) ?? "no ETA"
-                                    }}
-                                </div>
-                                <div class="text-[10px] text-muted-foreground">
-                                    {{ arrival.confidence }}
-                                </div>
+                            <div class="tabular truncate text-[11px] text-muted-foreground">
+                                <span v-if="formatDistance(arrival.distanceMeters)">
+                                    {{ formatDistance(arrival.distanceMeters) }} away ·
+                                </span>
+                                #{{ arrival.vehicleId }}
                             </div>
                         </div>
-                    </div>
-                    <div
+                        <div class="flex shrink-0 flex-col items-end gap-1">
+                            <div
+                                v-if="formatEta(arrival.etaSeconds, arrival.status)"
+                                class="tabular leading-none"
+                                :class="
+                                    arrival.status === 'arriving'
+                                        ? 'text-[var(--live)]'
+                                        : 'text-foreground'
+                                "
+                            >
+                                <span class="text-lg font-semibold tracking-tight">
+                                    {{ formatEta(arrival.etaSeconds, arrival.status)!.value }}
+                                </span>
+                                <span
+                                    v-if="formatEta(arrival.etaSeconds, arrival.status)!.unit"
+                                    class="ml-0.5 text-[11px] font-medium text-muted-foreground"
+                                >
+                                    {{ formatEta(arrival.etaSeconds, arrival.status)!.unit }}
+                                </span>
+                            </div>
+                            <div v-else class="text-lg leading-none font-semibold text-muted-foreground/50">
+                                —
+                            </div>
+                            <div
+                                class="flex items-end gap-0.5"
+                                :title="`${arrival.confidence} confidence`"
+                                :aria-label="`${arrival.confidence} confidence`"
+                            >
+                                <span
+                                    v-for="bar in 3"
+                                    :key="bar"
+                                    class="w-1 rounded-full"
+                                    :class="
+                                        bar <= confidenceLevel(arrival.confidence)
+                                            ? 'bg-foreground/50'
+                                            : 'bg-foreground/12'
+                                    "
+                                    :style="{ height: `${3 + bar * 2}px` }"
+                                />
+                            </div>
+                        </div>
+                    </li>
+                    <li
                         v-if="liveArrivalRows.length > 8"
-                        class="text-[10px] text-muted-foreground"
+                        class="px-3 py-2 text-center text-[11px] text-muted-foreground"
                     >
-                        +{{ liveArrivalRows.length - 8 }} more matched vehicles
+                        +{{ liveArrivalRows.length - 8 }} more vehicles
+                    </li>
+                </ul>
+            </div>
+        </section>
+
+        <!-- Timeline -->
+        <section class="mt-6">
+            <div class="flex items-center justify-between">
+                <div>
+                    <h3 class="text-sm font-semibold text-foreground">History</h3>
+                    <div class="text-[11px] text-muted-foreground">
+                        When buses actually passed, by day
                     </div>
                 </div>
+                <div class="flex items-center gap-0.5" aria-label="Timeline date range">
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        class="size-8 rounded-lg"
+                        :disabled="analyticsState === 'loading' || !activeAnalytics?.window.canGoOlder"
+                        aria-label="Show one day earlier"
+                        title="One day earlier"
+                        @click="onChangeAnalyticsOffset((activeAnalytics?.window.offset ?? 0) + 1)"
+                    >
+                        <ChevronLeft class="size-4" />
+                    </Button>
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        class="size-8 rounded-lg"
+                        :disabled="analyticsState === 'loading' || !activeAnalytics?.window.canGoNewer"
+                        aria-label="Show one day later"
+                        title="One day later"
+                        @click="onChangeAnalyticsOffset((activeAnalytics?.window.offset ?? 0) - 1)"
+                    >
+                        <ChevronRight class="size-4" />
+                    </Button>
+                </div>
             </div>
-        </div>
 
-        <div class="mt-4 flex items-center justify-between">
-            <div class="text-xs font-semibold text-foreground/70">Timeline</div>
-            <div class="flex items-center gap-1" aria-label="Timeline date range">
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    class="size-7"
-                    :disabled="analyticsState === 'loading' || !activeAnalytics?.window.canGoOlder"
-                    aria-label="Show one day earlier"
-                    title="One day earlier"
-                    @click="onChangeAnalyticsOffset((activeAnalytics?.window.offset ?? 0) + 1)"
-                >
-                    <ChevronLeft class="size-4" />
-                </Button>
-                <Button
-                    variant="ghost"
-                    size="icon"
-                    class="size-7"
-                    :disabled="analyticsState === 'loading' || !activeAnalytics?.window.canGoNewer"
-                    aria-label="Show one day later"
-                    title="One day later"
-                    @click="onChangeAnalyticsOffset((activeAnalytics?.window.offset ?? 0) - 1)"
-                >
-                    <ChevronRight class="size-4" />
-                </Button>
-            </div>
-        </div>
-
-        <div class="mt-3 rounded-lg border border-border bg-foreground/[0.02] p-3">
-            <div
-                v-if="analyticsState === 'loading' && !activeAnalytics"
-                class="text-[11px] text-muted-foreground"
-            >
-                Loading chart...
-            </div>
-            <div
-                v-else-if="analyticsState === 'error' && !activeAnalytics"
-                class="text-[11px] text-destructive"
-            >
-                {{ analyticsError }}
-            </div>
-            <div v-else>
+            <div class="mt-2.5 rounded-2xl border border-border bg-card p-3">
                 <div
-                    v-if="!activeAnalytics || graphDays.length === 0"
-                    class="text-[11px] text-muted-foreground"
+                    v-if="analyticsState === 'loading' && !activeAnalytics"
+                    class="h-40 animate-pulse rounded-xl bg-muted"
+                    aria-label="Loading history"
+                />
+                <div
+                    v-else-if="analyticsState === 'error' && !activeAnalytics"
+                    class="text-xs text-destructive"
                 >
-                    No history for these 8 days.
+                    {{ analyticsError }}
                 </div>
                 <div v-else>
                     <div
-                        class="flex justify-between pl-9 pr-2 text-[10px] text-muted-foreground"
+                        v-if="!activeAnalytics || graphDays.length === 0"
+                        class="py-6 text-center text-xs text-muted-foreground"
                     >
-                        <span
-                            v-for="day in graphDays"
-                            :key="day.date"
-                            class="flex-1 text-center"
-                            :class="
-                                isWeekend(day.date)
-                                    ? 'font-semibold text-rose-500 dark:text-rose-400'
-                                    : ''
-                            "
-                            :title="isWeekend(day.date) ? 'Weekend' : undefined"
-                        >
-                            {{ formatDayLabel(day.date, day.isToday) }}
-                        </span>
+                        No history for these 8 days.
                     </div>
-                    <div
-                        ref="chartScrollEl"
-                        class="mt-2 h-96 overflow-y-auto pr-1 themed-scroll"
-                        style="touch-action: pan-y"
-                        @pointerdown="onTimelinePointerDown"
-                        @pointermove="onTimelinePointerMove"
-                        @pointerup="onTimelinePointerEnd"
-                        @pointercancel="onTimelinePointerEnd"
-                    >
-                        <div ref="chartEl" class="relative" :style="chartStyle">
-                            <div class="absolute inset-y-0 left-0 w-8">
-                                <span
-                                    v-for="label in timeLabels"
-                                    :key="label.minutes"
-                                    class="absolute -translate-y-1/2 text-[10px]"
-                                    :class="
-                                        label.minutes % 60 === 0
-                                            ? 'text-muted-foreground'
-                                            : 'text-muted-foreground/50'
-                                    "
-                                    :style="{
-                                        top: `${((label.minutes - displayRange.min) / displayRange.span) * 100}%`,
-                                    }"
-                                >
-                                    {{ label.label }}
-                                </span>
-                            </div>
-                            <TooltipProvider :delay-duration="100">
-                                <div class="absolute inset-y-0 left-8 right-0">
-                                    <div
+                    <div v-else>
+                        <div
+                            class="tabular flex justify-between pr-1 pl-10 text-[10px] font-medium text-muted-foreground"
+                        >
+                            <span
+                                v-for="day in graphDays"
+                                :key="day.date"
+                                class="flex-1 text-center"
+                                :class="[
+                                    isWeekend(day.date) ? 'text-rose-500 dark:text-rose-400' : '',
+                                    day.isToday ? 'font-bold text-foreground' : '',
+                                ]"
+                                :title="isWeekend(day.date) ? 'Weekend' : undefined"
+                            >
+                                {{ formatDayLabel(day.date, day.isToday) }}
+                            </span>
+                        </div>
+                        <div
+                            ref="chartScrollEl"
+                            class="themed-scroll mt-2 h-96 overflow-y-auto pr-1"
+                            style="touch-action: pan-y"
+                            @pointerdown="onTimelinePointerDown"
+                            @pointermove="onTimelinePointerMove"
+                            @pointerup="onTimelinePointerEnd"
+                            @pointercancel="onTimelinePointerEnd"
+                        >
+                            <div ref="chartEl" class="relative" :style="chartStyle">
+                                <div class="tabular absolute inset-y-0 left-0 w-9">
+                                    <span
                                         v-for="label in timeLabels"
-                                        :key="`line-${label.minutes}`"
-                                        class="absolute left-0 right-0 border-t"
+                                        :key="label.minutes"
+                                        class="absolute -translate-y-1/2 text-[10px]"
                                         :class="
                                             label.minutes % 60 === 0
-                                                ? 'border-border'
-                                                : 'border-border/50'
+                                                ? 'font-medium text-muted-foreground'
+                                                : 'text-muted-foreground/50'
                                         "
                                         :style="{
                                             top: `${((label.minutes - displayRange.min) / displayRange.span) * 100}%`,
                                         }"
-                                    />
-                                    <div
-                                        v-for="tick in quarterTicks"
-                                        :key="`tick-${tick}`"
-                                        class="absolute left-0 right-0 border-t border-border/30"
-                                        :style="{
-                                            top: `${((tick - displayRange.min) / displayRange.span) * 100}%`,
-                                        }"
-                                    />
-                                    <div
-                                        v-for="(_, idx) in graphDays"
-                                        :key="`day-${idx}`"
-                                        class="absolute inset-y-0 border-l border-border/30"
-                                        :style="{
-                                            left: `${((idx + 0.5) / dayCount) * 100}%`,
-                                        }"
-                                    />
-                                    <div
-                                        v-if="nowLineStyle"
-                                        class="absolute left-0 right-0 border-t border-primary/50"
-                                        :style="nowLineStyle"
-                                    />
-                                    <Tooltip
-                                        v-for="point in graphPoints"
-                                        :key="point.key"
                                     >
-                                        <TooltipTrigger as-child>
-                                            <button
-                                                type="button"
-                                                class="absolute flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-primary/80"
-                                                :style="{
-                                                    left: pointStyle(point).left,
-                                                    top: pointStyle(point).top,
-                                                }"
-                                                :aria-label="formatPointLabel({ timestamp: point.timestamp, predicted: point.predicted })"
-                                                @click.stop="selectedTimelinePoint = point"
-                                                @focus="selectedTimelinePoint = point"
-                                            >
-                                                <span
-                                                    class="size-3 rounded-full border shadow-sm"
-                                                    :class="
-                                                        point.predicted
-                                                            ? 'bg-transparent opacity-50'
-                                                            : ''
-                                                    "
-                                                    :style="{
-                                                        backgroundColor: point.predicted ? 'transparent' : point.color,
-                                                        borderColor: point.color,
-                                                    }"
-                                                />
-                                            </button>
-                                        </TooltipTrigger>
-                                        <TooltipContent
-                                            side="top"
-                                            class="text-[11px]"
-                                        >
-                                            {{ formatPointLabel({ timestamp: point.timestamp, predicted: point.predicted }) }}
-                                        </TooltipContent>
-                                    </Tooltip>
+                                        {{ label.label }}
+                                    </span>
                                 </div>
-                            </TooltipProvider>
+                                <TooltipProvider :delay-duration="100">
+                                    <div class="absolute inset-y-0 right-0 left-9">
+                                        <div
+                                            v-for="(day, idx) in graphDays"
+                                            :key="`col-${idx}`"
+                                            class="absolute inset-y-0"
+                                            :class="
+                                                day.isToday
+                                                    ? 'bg-foreground/[0.035]'
+                                                    : isWeekend(day.date)
+                                                      ? 'bg-rose-500/[0.03]'
+                                                      : ''
+                                            "
+                                            :style="{
+                                                left: `${(idx / dayCount) * 100}%`,
+                                                width: `${100 / dayCount}%`,
+                                            }"
+                                        />
+                                        <div
+                                            v-for="label in timeLabels"
+                                            :key="`line-${label.minutes}`"
+                                            class="absolute right-0 left-0 border-t"
+                                            :class="
+                                                label.minutes % 60 === 0
+                                                    ? 'border-border'
+                                                    : 'border-border/50'
+                                            "
+                                            :style="{
+                                                top: `${((label.minutes - displayRange.min) / displayRange.span) * 100}%`,
+                                            }"
+                                        />
+                                        <div
+                                            v-for="tick in quarterTicks"
+                                            :key="`tick-${tick}`"
+                                            class="absolute right-0 left-0 border-t border-border/30"
+                                            :style="{
+                                                top: `${((tick - displayRange.min) / displayRange.span) * 100}%`,
+                                            }"
+                                        />
+                                        <div
+                                            v-if="nowLineStyle"
+                                            class="absolute right-0 left-0 z-[1] h-0 border-t-[1.5px] border-rose-500"
+                                            :style="nowLineStyle"
+                                        >
+                                            <span class="absolute -top-[4px] -left-[4px] size-[7px] rounded-full bg-rose-500" />
+                                        </div>
+                                        <Tooltip v-for="point in graphPoints" :key="point.key">
+                                            <TooltipTrigger as-child>
+                                                <button
+                                                    type="button"
+                                                    class="absolute z-[2] flex size-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                                                    :style="{
+                                                        left: pointStyle(point).left,
+                                                        top: pointStyle(point).top,
+                                                    }"
+                                                    :aria-label="formatPointLabel({ timestamp: point.timestamp, predicted: point.predicted })"
+                                                    @click.stop="selectedTimelinePoint = point"
+                                                    @focus="selectedTimelinePoint = point"
+                                                >
+                                                    <span
+                                                        class="size-2.5 rounded-full border-[1.5px] ring-2 ring-card"
+                                                        :class="point.predicted ? 'opacity-60' : ''"
+                                                        :style="{
+                                                            backgroundColor: point.predicted ? 'transparent' : point.color,
+                                                            borderColor: point.color,
+                                                        }"
+                                                    />
+                                                </button>
+                                            </TooltipTrigger>
+                                            <TooltipContent side="top" class="text-[11px]">
+                                                {{ getRouteShortName(point.routeId) }} ·
+                                                {{ formatPointLabel({ timestamp: point.timestamp, predicted: point.predicted }) }}
+                                            </TooltipContent>
+                                        </Tooltip>
+                                    </div>
+                                </TooltipProvider>
+                            </div>
+                        </div>
+                        <div
+                            v-if="selectedTimelinePoint"
+                            class="mt-2 flex items-center gap-2 rounded-xl bg-muted px-3 py-2 text-xs text-foreground"
+                            role="status"
+                        >
+                            <span
+                                class="size-2.5 shrink-0 rounded-full border-[1.5px]"
+                                :class="selectedTimelinePoint.predicted ? 'opacity-60' : ''"
+                                :style="{
+                                    backgroundColor: selectedTimelinePoint.predicted ? 'transparent' : selectedTimelinePoint.color,
+                                    borderColor: selectedTimelinePoint.color,
+                                }"
+                            />
+                            <span class="tabular min-w-0 flex-1">
+                                <span class="font-semibold">{{ getRouteShortName(selectedTimelinePoint.routeId) }}</span>
+                                · {{ selectedTimelinePoint.dayLabel }}
+                                · {{ formatPointLabel(selectedTimelinePoint) }}
+                            </span>
+                            <button
+                                type="button"
+                                class="grid size-5 place-items-center rounded-full text-muted-foreground hover:text-foreground"
+                                aria-label="Close selected timeline event"
+                                @click="selectedTimelinePoint = null"
+                            >
+                                ×
+                            </button>
                         </div>
                     </div>
-                    <div
-                        v-if="selectedTimelinePoint"
-                        class="mt-2 flex items-center gap-2 rounded-md border border-border bg-background px-3 py-2 text-[11px] text-foreground"
-                        role="status"
-                    >
-                        <span
-                            class="size-2.5 shrink-0 rounded-full border"
-                            :class="selectedTimelinePoint.predicted ? 'bg-transparent opacity-50' : ''"
-                            :style="{
-                                backgroundColor: selectedTimelinePoint.predicted ? 'transparent' : selectedTimelinePoint.color,
-                                borderColor: selectedTimelinePoint.color,
-                            }"
-                        />
-                        <span class="min-w-0 flex-1">
-                            Route {{ getRouteShortName(selectedTimelinePoint.routeId) }}
-                            · {{ selectedTimelinePoint.dayLabel }}
-                            · {{ formatPointLabel(selectedTimelinePoint) }}
+                    <div class="mt-3 flex items-center gap-4 text-[11px] text-muted-foreground">
+                        <span class="flex items-center gap-1.5">
+                            <span class="size-2 rounded-full bg-foreground/70" />
+                            Actual
                         </span>
-                        <button
-                            type="button"
-                            class="text-muted-foreground"
-                            aria-label="Close selected timeline event"
-                            @click="selectedTimelinePoint = null"
-                        >
-                            ×
-                        </button>
+                        <span class="flex items-center gap-1.5">
+                            <span class="size-2 rounded-full border-[1.5px] border-foreground/70 opacity-60" />
+                            Predicted today
+                        </span>
+                        <span class="flex items-center gap-1.5">
+                            <span class="h-0 w-3 border-t-[1.5px] border-rose-500" />
+                            Now
+                        </span>
                     </div>
                 </div>
-                <div
-                    class="mt-2 flex items-center gap-3 text-[10px] text-muted-foreground"
-                >
-                    <span class="flex items-center gap-1">
-                        <span class="h-2 w-2 rounded-full bg-primary" />
-                        Actual
-                    </span>
-                    <span class="flex items-center gap-1">
-                        <span
-                            class="h-2 w-2 rounded-full border border-primary bg-transparent"
-                        />
-                        Predicted for today
-                    </span>
-                </div>
             </div>
-        </div>
+        </section>
     </div>
 </template>

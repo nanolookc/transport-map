@@ -1,26 +1,34 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { Checkbox } from "@/components/ui/checkbox";
+import { Switch } from "@/components/ui/switch";
 import { Button } from "@/components/ui/button";
 import {
-    Bug,
     Star,
     X,
-    Layers,
     Sun,
     Moon,
     Search,
     RotateCcw,
     LocateFixed,
     LoaderCircle,
+    Plus,
+    Minus,
+    Settings2,
+    BusFront,
+    TramFront,
+    Route as RouteIcon,
+    Gauge,
+    Clock,
+    Accessibility,
+    Bike,
 } from "lucide-vue-next";
+import { readableTextOn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import {
     Dialog,
     DialogContent,
     DialogHeader,
     DialogTitle,
-    DialogTrigger,
 } from "@/components/ui/dialog";
 import {
     Drawer,
@@ -28,7 +36,6 @@ import {
     DrawerContent,
     DrawerHeader,
     DrawerTitle,
-    DrawerTrigger,
 } from "@/components/ui/drawer";
 import StopPanel from "@/components/stop.vue";
 import RouteList from "@/components/RouteList.vue";
@@ -163,6 +170,10 @@ type LeafletMap = {
         options?: { padding?: [number, number] },
     ) => void;
     createPane: (name: string) => { style: { zIndex: string } };
+    zoomIn: () => void;
+    zoomOut: () => void;
+    getZoom: () => number;
+    on: (event: string, handler: () => void) => void;
     remove: () => void;
     removeLayer: (layer: unknown) => void;
 };
@@ -171,6 +182,7 @@ type LeafletMarker = {
     addTo: (map: LeafletMap) => void;
     setLatLng: (coords: [number, number]) => void;
     setIcon: (icon: unknown) => void;
+    setZIndexOffset: (offset: number) => void;
     on: (event: string, handler: () => void) => void;
 };
 
@@ -198,12 +210,11 @@ const mobileStopOpen = ref(false);
 const mobileStopSnapPoint = ref<number | string>(0.7);
 const desktopStopOpen = ref(false);
 const isMobile = ref(false);
+const mapZoom = ref(12);
 const nowTick = ref(Date.now());
 const routeSearch = ref("");
 const isDark = ref(false);
 const isTouchUi = ref(false);
-const statsInfoOpen = ref(false);
-const statsInfoRef = ref<HTMLElement | null>(null);
 const loadState = ref<"idle" | "loading" | "error">("idle");
 const errorMessage = ref<string | null>(null);
 const locationState = ref<"idle" | "loading" | "success" | "error">("idle");
@@ -241,7 +252,6 @@ const savedRouteView = ref<{
 } | null>(null);
 
 let map: LeafletMap | null = null;
-let tileLayer: any = null;
 let refreshTimer: number | null = null;
 let liveStopTimer: number | null = null;
 let tickTimer: number | null = null;
@@ -267,8 +277,11 @@ const shapesUrl = "/api/proxy/shapes";
 const stopsUrl = "/api/proxy/stops";
 const stopTimesUrl = "/api/proxy/stop_times";
 
-const LIGHT_TILES = "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png";
-const DARK_TILES = "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
+// CARTO basemaps now require an API key, so we use the standard OSM tiles and
+// tone them down (light) or invert them (dark) with a CSS filter on the layer.
+const BASEMAP_TILES = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+const TILE_ATTRIBUTION =
+    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
 const VEHICLE_REFRESH_MS = 15_000;
 const VEHICLE_MOTION_MS = 650;
 
@@ -338,11 +351,15 @@ const ensureVisibleColor = (hex: string): string => {
     const normalized = normalizeHexColor(hex);
     if (!normalized) return hex;
     const [h, s, l] = hexToHsl(normalized);
+    if (isDark.value && s < 0.15 && l < 0.42) {
+        // Colourless (black/dark grey) routes: invert to near-white on the dark map
+        // instead of lifting them into a muddy grey.
+        return "#eceef2";
+    }
     if (isDark.value && l < 0.42) {
         // Lift dark colors just enough for dark map contrast, without washing into white.
         const newL = Math.max(l, 0.45 + l * 0.3);
-        const newS = s < 0.08 ? 0.08 : s;
-        return hslToHex(h, newS, newL);
+        return hslToHex(h, s, newL);
     }
     if (!isDark.value && l > 0.85) {
         return hslToHex(h, Math.min(s * 1.2, 1), Math.min(l, 0.7));
@@ -350,19 +367,19 @@ const ensureVisibleColor = (hex: string): string => {
     return normalized;
 };
 
+const applyThemeClass = () => {
+    document.documentElement.classList.toggle("dark", isDark.value);
+    document
+        .querySelector('meta[name="theme-color"]')
+        ?.setAttribute("content", isDark.value ? "#1b1c21" : "#ffffff");
+};
+
 const toggleTheme = () => {
     isDark.value = !isDark.value;
-    document.documentElement.classList.toggle("dark", isDark.value);
-    localStorage.setItem("local-bus:theme", isDark.value ? "dark" : "light");
-    if (map && tileLayer) {
-        map.removeLayer(tileLayer);
-        const L = window.L;
-        tileLayer = L.tileLayer(isDark.value ? DARK_TILES : LIGHT_TILES, {
-            maxZoom: 19,
-            attribution: "&copy; OpenStreetMap & CartoDB",
-        });
-        tileLayer.addTo(map);
-    }
+    applyThemeClass();
+    try {
+        localStorage.setItem("local-bus:theme", isDark.value ? "dark" : "light");
+    } catch {}
     applyVehicleFilter();
     refreshRouteLayersIfReady();
     if (stopsById.value.size > 0) addAllStops();
@@ -468,12 +485,15 @@ const getVehicleAgeMinutes = (vehicle: Vehicle) => {
 
 const isVehicleStale = (vehicle: Vehicle) => getVehicleAgeMinutes(vehicle) > 60;
 
-const getVehicleColor = (vehicle: Vehicle) => {
+const getVehicleFreshness = (vehicle: Vehicle) => {
     const ageMinutes = getVehicleAgeMinutes(vehicle);
-    if (ageMinutes <= 2) return "#16a34a";
-    if (ageMinutes <= 15) return "#facc15";
-    return "#dc2626";
+    if (ageMinutes <= 2) return "live";
+    if (ageMinutes <= 15) return "aging";
+    return "stale";
 };
+
+const escapeHtml = (value: string) =>
+    value.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
 const toRad = (deg: number) => (deg * Math.PI) / 180;
 const toDeg = (rad: number) => (rad * 180) / Math.PI;
@@ -565,16 +585,25 @@ const createVehicleIcon = (
     bearing: number | null,
     isSelected: boolean,
 ) => {
-    const color = getVehicleColor(vehicle);
     const L = window.L;
-    const rotation = bearing ?? 0;
-    const unknownClass = bearing === null ? " is-unknown" : "";
-    const selectedClass = isSelected ? " is-selected" : "";
+    const known = knownRouteIdsSet.value.has(vehicle.route_id);
+    const bg = known
+        ? getRouteColor(vehicle.route_id)
+        : isDark.value
+          ? "#6b7280"
+          : "#4b5563";
+    const fg = readableTextOn(bg);
+    const label = escapeHtml(
+        known ? getRouteShortName(vehicle.route_id) : String(vehicle.route_id ?? "?"),
+    );
+    const classes = ["vm", `is-${getVehicleFreshness(vehicle)}`];
+    if (bearing === null) classes.push("is-unknown");
+    if (isSelected) classes.push("is-selected");
     return L.divIcon({
         className: "vehicle-icon",
-        html: `<span class="vehicle-marker${unknownClass}${selectedClass}" style="--vehicle-color:${color};--vehicle-rotation:${rotation}deg;"><span class="vehicle-arrow"></span><span class="vehicle-dot"></span></span>`,
-        iconSize: [16, 16],
-        iconAnchor: [8, 8],
+        html: `<div class="${classes.join(" ")}" style="--vm-bg:${bg};--vm-fg:${fg};--vm-rot:${bearing ?? 0}deg"><span class="vm-heading"></span><span class="vm-pill">${label}</span></div>`,
+        iconSize: [36, 36],
+        iconAnchor: [18, 18],
     });
 };
 
@@ -583,21 +612,34 @@ const clearRouteLayers = () => {
     routeLayers.splice(0).forEach((layer) => map?.removeLayer(layer));
 };
 
-const addPolyline = (points: ShapePoint[], color: string) => {
+const addPolyline = (points: ShapePoint[], color: string, focused: boolean) => {
     if (!map || points.length === 0) return;
     const L = window.L;
     const latLngs = points.map((point) => [
         point.shape_pt_lat,
         point.shape_pt_lon,
     ]);
+    const casing = L.polyline(latLngs, {
+        color: isDark.value ? "#111215" : "#ffffff",
+        weight: focused ? 9 : 5.5,
+        opacity: focused ? 0.95 : 0.8,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
+        pane: "routeCasing",
+    });
     const line = L.polyline(latLngs, {
         color,
-        weight: 4,
-        opacity: 0.9,
+        weight: focused ? 5 : 2.5,
+        opacity: focused ? 1 : 0.75,
+        lineCap: "round",
+        lineJoin: "round",
+        interactive: false,
         pane: "routes",
     });
+    casing.addTo(map);
     line.addTo(map);
-    routeLayers.push(line);
+    routeLayers.push(casing, line);
 };
 
 const clearStopLayers = () => {
@@ -618,15 +660,22 @@ const isStopDimmed = (stopId: number) => {
 const getStopMarkerStyle = (stopId: number, isSelected: boolean) => {
     const dimStop = isStopDimmed(stopId);
     const dark = isDark.value;
+    const zoom = mapZoom.value;
+    // Scale with zoom so the city overview isn't buried under stop dots, while
+    // keeping close-up targets comfortably tappable on touch screens.
+    const touchBoost = isTouchUi.value ? 1.5 : 0;
+    const baseRadius =
+        zoom >= 17 ? 7 : zoom >= 16 ? 6 : zoom >= 15 ? 5 : zoom >= 14 ? 4 : zoom >= 13 ? 3 : 2;
+    const radius = isSelected ? Math.max(9, baseRadius + 3) : baseRadius + (zoom >= 15 ? touchBoost : 0);
+    const ink = dark ? "#e5e7eb" : "#1f2430";
+    const paper = dark ? "#26282e" : "#ffffff";
     return {
-        // Stops are primarily selected directly on the map. Keep their visual
-        // target comfortably tappable on touch screens as well as desktop.
-        radius: isSelected ? 10 : 8,
-        color: isSelected ? (dark ? "#ffffff" : "#111111") : dark ? "rgba(255,255,255,0.3)" : "#0f172a",
-        weight: isSelected ? 2.5 : dimStop ? (dark ? 0.8 : 1) : (dark ? 1.2 : 1.5),
-        fillColor: isSelected ? (dark ? "#ffffff" : "#111111") : dark ? "rgba(255,255,255,0.7)" : "#ffffff",
-        opacity: dimStop ? (dark ? 0.3 : 0.5) : (dark ? 0.8 : 0.9),
-        fillOpacity: dimStop ? (dark ? 0.2 : 0.5) : isSelected ? 0.9 : (dark ? 0.5 : 0.9),
+        radius,
+        color: isSelected ? paper : ink,
+        weight: isSelected ? 3 : zoom >= 14 ? 1.5 : 1,
+        fillColor: isSelected ? ink : paper,
+        opacity: dimStop ? 0.25 : isSelected ? 1 : zoom >= 14 ? 0.85 : 0.6,
+        fillOpacity: dimStop ? 0.35 : 1,
         pane: "stops",
     };
 };
@@ -722,34 +771,61 @@ const onlineRoutesCount = computed(() => {
     return set.size;
 });
 
-const refreshStatusText = computed(() => {
-    if (lastFetch.value) {
-        return `Updated ${lastFetch.value.toLocaleTimeString()}`;
+const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key !== "Escape") return;
+    if (debugOpen.value || mobileRoutesOpen.value || mobileStopOpen.value) return;
+    if (selectedVehicle.value || selectedStop.value) {
+        desktopStopOpen.value = false;
+        clearSelection();
     }
-    return "Waiting for data...";
+};
+
+const zoomIn = () => map?.zoomIn();
+const zoomOut = () => map?.zoomOut();
+
+const liveStatus = computed<"live" | "idle" | "error">(() => {
+    if (loadState.value === "error") return "error";
+    if (!lastFetch.value) return "idle";
+    return nowTick.value - lastFetch.value.getTime() > 3 * 60_000 ? "idle" : "live";
 });
 
-const onStatsInfoEnter = () => {
-    if (isTouchUi.value) return;
-    statsInfoOpen.value = true;
+const lastFetchLabel = computed(() =>
+    lastFetch.value
+        ? lastFetch.value.toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: false,
+          })
+        : "—",
+);
+
+const routeSelectionLabel = computed(() =>
+    showAllRoutes.value || selectedRouteIds.value.length === 0
+        ? null
+        : `${selectedRouteIds.value.length} selected`,
+);
+
+const selectedVehicleTrip = computed(() => {
+    const tripId = selectedVehicle.value?.trip_id;
+    return tripId ? (tripById.value.get(tripId) ?? null) : null;
+});
+
+const selectedVehicleRoute = computed(() => {
+    const routeId = selectedVehicle.value?.route_id;
+    return routeId != null ? (routeById.value.get(routeId) ?? null) : null;
+});
+
+const routeBadgeStyle = (routeId: number) => {
+    const bg = knownRouteIdsSet.value.has(routeId)
+        ? getRouteColor(routeId)
+        : "#6b7280";
+    return { backgroundColor: bg, color: readableTextOn(bg) };
 };
 
-const onStatsInfoLeave = () => {
-    if (isTouchUi.value) return;
-    statsInfoOpen.value = false;
-};
-
-const onStatsInfoTap = () => {
-    if (!isTouchUi.value) return;
-    statsInfoOpen.value = !statsInfoOpen.value;
-};
-
-const onDocumentPointerDown = (event: Event) => {
-    if (!isTouchUi.value || !statsInfoOpen.value) return;
-    const target = event.target as Node | null;
-    if (!target) return;
-    if (statsInfoRef.value?.contains(target)) return;
-    statsInfoOpen.value = false;
+const isAccessible = (value: string | null | undefined) => {
+    if (typeof value !== "string") return false;
+    const v = value.trim();
+    return /^(1|yes|true)$/i.test(v) || /(^|_)accessible$/i.test(v);
 };
 
 const routeIdsToShow = computed(() => {
@@ -827,13 +903,6 @@ const getStopRouteIds = (stopId: number) => {
         if (trip) routeIds.add(trip.route_id);
     });
     return Array.from(routeIds).sort((a, b) => a - b);
-};
-
-const getVehicleDirectionLabel = (tripId: string | null) => {
-    if (!tripId) return "Unknown";
-    const trip = tripById.value.get(tripId);
-    if (!trip) return "Unknown";
-    return trip.direction_id === 0 ? "Way" : "Roundway";
 };
 
 const getVehicleDirectionId = (tripId: string | null) => {
@@ -1024,12 +1093,12 @@ const resetRouteSelection = () => {
     selectedRouteIds.value = [];
 };
 
-const setShowAllVehicles = (checked: boolean | "indeterminate") => {
-    showAllVehicles.value = checked === true;
+const setShowAllVehicles = (checked: boolean) => {
+    showAllVehicles.value = checked;
 };
 
-const setShowAllRoutes = (checked: boolean | "indeterminate") => {
-    showAllRoutes.value = checked === true;
+const setShowAllRoutes = (checked: boolean) => {
+    showAllRoutes.value = checked;
 };
 
 const applyStopRoutes = (stopId: number) => {
@@ -1245,6 +1314,8 @@ const updateMarkers = (vehicles: Vehicle[]) => {
         if (!marker) {
             const newMarker = L.marker([vehicle.latitude, vehicle.longitude], {
                 icon,
+                zIndexOffset: isSelected ? 1000 : 0,
+                keyboard: false,
             });
             newMarker.on("click", () => {
                 selectedVehicle.value = vehiclesById.get(vehicle.id) ?? null;
@@ -1271,6 +1342,7 @@ const updateMarkers = (vehicles: Vehicle[]) => {
                 lon: vehicle.longitude,
             });
             marker.setIcon(icon);
+            marker.setZIndexOffset(isSelected ? 1000 : 0);
         }
     });
 
@@ -1393,6 +1465,7 @@ const applyRouteLayers = () => {
         directionFilter.value === "all" ? null : Number(directionFilter.value);
     const routeIds = routeIdsToShow.value;
     if (routeIds.length === 0) return;
+    const focused = !showAllRoutes.value && selectedRouteIds.value.length > 0;
 
     routeIds.forEach((routeId) => {
         const color = getRouteColor(routeId);
@@ -1413,7 +1486,7 @@ const applyRouteLayers = () => {
         tripsByDirection.forEach((trip) => {
             const points = shapesById.value.get(trip.shape_id);
             if (points) {
-                addPolyline(points, color);
+                addPolyline(points, color, focused);
             }
             // Stops are shown globally now.
         });
@@ -1571,19 +1644,27 @@ const initMap = async () => {
     const mapInstance = L.map(mapEl.value, {
         zoomControl: false,
     });
+    mapInstance.createPane("routeCasing").style.zIndex = "399";
     mapInstance.createPane("routes").style.zIndex = "400";
     mapInstance.createPane("stops").style.zIndex = "550";
     mapInstance.createPane("userLocation").style.zIndex = "650";
     map = mapInstance;
 
-    tileLayer = L.tileLayer(isDark.value ? DARK_TILES : LIGHT_TILES, {
+    const tileLayer = L.tileLayer(BASEMAP_TILES, {
         maxZoom: 19,
-        attribution: "&copy; OpenStreetMap & CartoDB",
+        attribution: TILE_ATTRIBUTION,
+        className: "basemap-tiles",
     });
     tileLayer.addTo(mapInstance);
 
     mapInstance.setView([47.16, 27.58], 12);
-    L.control.zoom({ position: "bottomright" }).addTo(mapInstance);
+    mapZoom.value = mapInstance.getZoom();
+    mapInstance.on("zoomend", () => {
+        const next = mapInstance.getZoom();
+        if (next === mapZoom.value) return;
+        mapZoom.value = next;
+        updateStopStyles();
+    });
 
     fetchRoutes();
     fetchTrips();
@@ -1604,14 +1685,16 @@ onMounted(() => {
     isTouchUi.value =
         window.matchMedia("(hover: none), (pointer: coarse)").matches ||
         navigator.maxTouchPoints > 0;
-    document.addEventListener("pointerdown", onDocumentPointerDown);
+    let storedTheme: string | null = null;
     try {
-        const theme = localStorage.getItem("local-bus:theme");
-        if (theme === "dark") {
-            isDark.value = true;
-            document.documentElement.classList.add("dark");
-        }
+        storedTheme = localStorage.getItem("local-bus:theme");
     } catch {}
+    isDark.value =
+        storedTheme === "dark" ||
+        (storedTheme === null &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+    applyThemeClass();
+    document.addEventListener("keydown", onKeyDown);
     initMap();
     tickTimer = window.setInterval(() => {
         nowTick.value = Date.now();
@@ -1757,7 +1840,7 @@ watch(
 
 onBeforeUnmount(() => {
     window.removeEventListener("resize", checkMobile);
-    document.removeEventListener("pointerdown", onDocumentPointerDown);
+    document.removeEventListener("keydown", onKeyDown);
     if (refreshTimer) {
         window.clearInterval(refreshTimer);
     }
@@ -1776,45 +1859,106 @@ onBeforeUnmount(() => {
 });
 </script>
 
+
 <template>
-    <section class="overflow-hidden relative w-full h-screen md:flex">
+    <section class="relative h-dvh w-full overflow-hidden bg-background md:flex">
+        <!-- ───────────── Desktop sidebar ───────────── -->
         <aside
-            class="hidden flex-col shrink-0 px-4 py-4 w-80 h-full border-r md:flex xl:w-96 bg-background/95 border-border"
+            class="relative z-10 hidden h-full w-[340px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar md:flex xl:w-[380px]"
         >
-            <div class="flex justify-between items-center text-lg">
-                <div class="flex gap-2 items-baseline">
-                    <div class="font-bold tracking-tight text-foreground">
-                        Routes
-                    </div>
-                    <span class="text-muted-foreground">
-                        {{
-                            showAllRoutes || selectedRouteIds.length === 0
-                                ? "All"
-                                : `${selectedRouteIds.length} selected`
-                        }}
-                    </span>
-                </div>
-                <Button
-                    v-if="selectedRouteIds.length > 0"
-                    variant="ghost"
-                    size="icon"
-                    class="w-7 h-7 text-muted-foreground hover:text-foreground"
-                    aria-label="Reset route selection"
-                    title="Reset route selection"
-                    @click="resetRouteSelection"
+            <header class="flex items-center gap-3 px-5 pt-5 pb-4">
+                <div
+                    class="grid size-10 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground shadow-sm"
                 >
-                    <RotateCcw class="w-3.5 h-3.5" />
-                </Button>
-            </div>
-            <div class="relative mt-2">
-                <Search class="absolute left-2.5 top-1/2 w-3.5 h-3.5 -translate-y-1/2 text-muted-foreground/50" />
-                <Input
-                    v-model="routeSearch"
-                    placeholder="Search routes..."
-                    class="h-10 text-sm pl-8 bg-foreground/[0.03] border-foreground/[0.06] rounded-lg focus-visible:ring-primary/30 focus-visible:border-primary/40"
+                    <BusFront class="size-5" />
+                </div>
+                <div class="min-w-0 flex-1">
+                    <div class="text-[15px] font-semibold tracking-tight">
+                        Transport
+                    </div>
+                    <div
+                        class="tabular mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground"
+                        :title="errorMessage ?? `Updated ${lastFetchLabel}`"
+                    >
+                        <span
+                            class="live-dot"
+                            :class="{
+                                'is-error': liveStatus === 'error',
+                                'is-idle': liveStatus === 'idle',
+                            }"
+                        />
+                        <span v-if="liveStatus === 'error'" class="text-destructive">
+                            Connection lost
+                        </span>
+                        <span v-else class="truncate">
+                            {{ onlineVehiclesCount }} live · {{ onlineRoutesCount }} routes ·
+                            {{ lastFetchLabel }}
+                        </span>
+                    </div>
+                </div>
+                <button
+                    type="button"
+                    class="grid size-9 place-items-center rounded-lg text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                    :aria-label="isDark ? 'Switch to light theme' : 'Switch to dark theme'"
+                    :title="isDark ? 'Light theme' : 'Dark theme'"
+                    @click="toggleTheme"
+                >
+                    <Moon v-if="!isDark" class="size-[18px]" />
+                    <Sun v-else class="size-[18px]" />
+                </button>
+                <button
+                    type="button"
+                    class="-mr-2 grid size-9 place-items-center rounded-lg text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                    aria-label="Map settings"
+                    title="Map settings"
+                    @click="debugOpen = true"
+                >
+                    <Settings2 class="size-[18px]" />
+                </button>
+            </header>
+
+            <div class="space-y-3 px-5 pb-4">
+                <div class="relative">
+                    <Search
+                        class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground/70"
+                    />
+                    <Input
+                        v-model="routeSearch"
+                        placeholder="Search route or destination"
+                        class="h-10 rounded-xl border-transparent bg-muted pl-9 text-sm shadow-none focus-visible:border-ring focus-visible:bg-background"
+                    />
+                </div>
+                <DirectionFilter
+                    :direction-filter="directionFilter"
+                    @change="directionFilter = $event"
                 />
             </div>
-            <div class="overflow-y-auto flex-1 pr-1 mt-3 themed-scroll">
+
+            <div
+                class="flex items-center justify-between border-t border-sidebar-border px-5 pt-4 pb-2"
+            >
+                <div class="flex items-baseline gap-2">
+                    <span
+                        class="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase"
+                    >
+                        Routes
+                    </span>
+                    <span v-if="routeSelectionLabel" class="text-xs text-muted-foreground/70">
+                        {{ routeSelectionLabel }}
+                    </span>
+                </div>
+                <button
+                    v-if="selectedRouteIds.length > 0"
+                    type="button"
+                    class="-mr-1.5 flex items-center gap-1 rounded-md px-1.5 py-1 text-xs font-medium text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                    @click="resetRouteSelection"
+                >
+                    <RotateCcw class="size-3.5" />
+                    Reset
+                </button>
+            </div>
+
+            <div class="themed-scroll min-h-0 flex-1 overflow-y-auto px-3 pb-4">
                 <RouteList
                     :routes="routes"
                     :filtered-routes="filteredRoutes"
@@ -1825,476 +1969,384 @@ onBeforeUnmount(() => {
                     :toggle-route-selection="toggleRouteSelection"
                     :toggle-favorite-route="toggleFavoriteRoute"
                     :should-show-unknown-routes="shouldShowUnknownRoutes"
-                    />
-                <DirectionFilter :direction-filter="directionFilter" @change="directionFilter = $event" />
+                    :get-route-color="getRouteColor"
+                    :loading="routesLoadState === 'loading'"
+                />
             </div>
+
             <div
-                v-if="routesLoadState === 'loading'"
-                class="mt-3 text-[11px] text-muted-foreground"
+                v-if="
+                    shapesLoadState === 'loading' ||
+                    tripsLoadState === 'loading' ||
+                    stopsLoadState === 'loading' ||
+                    stopTimesLoadState === 'loading' ||
+                    routesError ||
+                    shapesError ||
+                    tripsError ||
+                    stopsError ||
+                    stopTimesError
+                "
+                class="flex items-center gap-2 border-t border-sidebar-border px-5 py-2.5 text-xs"
             >
-                Loading routes...
-            </div>
-            <div
-                v-if="routesLoadState === 'error'"
-                class="mt-2 text-[11px] text-destructive"
-            >
-                {{ routesError }}
-            </div>
-            <div
-                v-if="routeIdsToShow.length > 0"
-                class="mt-2 text-[11px] text-muted-foreground"
-            >
-                <span
+                <template
                     v-if="
-                        shapesLoadState === 'loading' ||
-                        tripsLoadState === 'loading' ||
-                        stopsLoadState === 'loading' ||
-                        stopTimesLoadState === 'loading'
+                        routesError ||
+                        shapesError ||
+                        tripsError ||
+                        stopsError ||
+                        stopTimesError
                     "
                 >
-                    Loading route layers...
-                </span>
-            </div>
-            <div
-                v-if="shapesError || tripsError || stopsError || stopTimesError"
-                class="mt-2 text-[11px] text-destructive"
-            >
-                {{ shapesError || tripsError || stopsError || stopTimesError }}
+                    <span class="text-destructive">
+                        {{
+                            routesError ||
+                            shapesError ||
+                            tripsError ||
+                            stopsError ||
+                            stopTimesError
+                        }}
+                    </span>
+                </template>
+                <template v-else>
+                    <LoaderCircle class="size-3.5 animate-spin text-muted-foreground" />
+                    <span class="text-muted-foreground">Loading map layers…</span>
+                </template>
             </div>
         </aside>
 
-        <div class="absolute inset-0 md:relative md:flex-1 md:min-w-0">
-            <div
-                class="absolute top-0 right-0 left-0 pt-4 px-4 z-1000 flex items-center gap-3 max-w-full overflow-x-auto scrollbar-hide flex-nowrap"
-            >
-                <Drawer v-model:open="mobileRoutesOpen">
-                    <DrawerTrigger as-child>
-                        <button
-                            type="button"
-                            class="flex flex-shrink-0 justify-center items-center w-9 h-9 rounded-full border border-border/70 transition md:hidden glass text-muted-foreground hover:text-foreground glow-accent-sm"
-                            aria-label="Open routes"
-                            title="Routes"
-                        >
-                            <Layers class="w-4 h-4" />
-                        </button>
-                    </DrawerTrigger>
-                    <DrawerContent class="h-[80vh] glass-strong">
-                        <DrawerHeader class="pb-4 border-b border-border">
-                            <div class="flex justify-between items-center">
-                                <DrawerTitle class="text-foreground">Routes</DrawerTitle>
-                                <DrawerClose as-child>
-                                    <Button
-                                        variant="ghost"
-                                        size="icon"
-                                        class="w-8 h-8 text-muted-foreground hover:text-foreground"
-                                    >
-                                        <X class="w-4 h-4" />
-                                    </Button>
-                                </DrawerClose>
-                            </div>
-                        </DrawerHeader>
-                        <div class="overflow-y-auto flex-1 p-4 themed-scroll">
-                            <div class="relative mt-2">
-                                <Search class="absolute left-2.5 top-1/2 w-3.5 h-3.5 -translate-y-1/2 text-muted-foreground/50" />
-                                <Input
-                                    v-model="routeSearch"
-                                    placeholder="Search routes..."
-                                    class="h-8 text-xs pl-8 bg-foreground/[0.03] border-foreground/[0.06] rounded-lg focus-visible:ring-primary/30 focus-visible:border-primary/40"
-                                />
-                            </div>
-                            <RouteList
-                                id-prefix="mobile-"
-                                :routes="routes"
-                                :filtered-routes="filteredRoutes"
-                                :unknown-route-ids="unknownRouteIds"
-                                :is-touch-ui="isTouchUi"
-                                :is-route-selected="isRouteSelected"
-                                :is-route-favorite="isRouteFavorite"
-                                :toggle-route-selection="toggleRouteSelection"
-                                :toggle-favorite-route="toggleFavoriteRoute"
-                                :should-show-unknown-routes="shouldShowUnknownRoutes"
-                            />
-                            <DirectionFilter :direction-filter="directionFilter" @change="directionFilter = $event" />
-                        </div>
-                    </DrawerContent>
-                </Drawer>
+        <!-- ───────────── Map area ───────────── -->
+        <div class="absolute inset-0 md:relative md:min-w-0 md:flex-1">
+            <div ref="mapEl" class="absolute inset-0 z-0"></div>
 
+            <!-- Top overlay -->
+            <div
+                class="pointer-events-none absolute inset-x-0 top-0 z-1000 flex flex-col gap-2 p-3 pt-[max(0.75rem,env(safe-area-inset-top))] md:p-4"
+            >
+                <!-- Mobile toolbar -->
                 <div
-                    v-if="favoriteRouteIds.length > 0"
-                    class="flex flex-shrink-0 gap-3 items-center px-2 py-1 h-9 text-sm rounded-full border border-border/70 glass glow-accent-sm"
+                    class="glass glow-accent-sm pointer-events-auto flex items-center gap-1.5 rounded-2xl p-1.5 md:hidden"
                 >
                     <button
                         type="button"
-                        class="p-1 rounded-full text-primary shrink-0"
-                        title="Show all favorites"
-                        @click="applyAllFavorites"
+                        class="flex h-10 shrink-0 items-center gap-2 rounded-xl bg-primary px-3.5 text-sm font-semibold text-primary-foreground transition active:scale-[0.97]"
+                        aria-label="Open routes"
+                        @click="mobileRoutesOpen = true"
                     >
-                        <Star class="w-4 h-4 fill-primary" />
-                    </button>
-                    <div class="flex flex-nowrap gap-1.5">
-                        <button
-                            v-for="routeId in favoriteRouteIds"
-                            :key="routeId"
-                            type="button"
-                            class="px-2 py-0.5 font-semibold whitespace-nowrap rounded-full transition shrink-0"
-                            :class="
-                                isRouteSelected(routeId)
-                                    ? 'bg-foreground text-background hover:bg-foreground/90'
-                                    : 'text-foreground/70 hover:bg-foreground/10'
-                            "
-                            @click="openRouteFromFavorite(routeId)"
-                            :title="`Show ${getRouteShortName(routeId)}`"
+                        <RouteIcon class="size-4" />
+                        Routes
+                        <span
+                            v-if="!showAllRoutes && selectedRouteIds.length > 0"
+                            class="tabular -mr-1 grid h-5 min-w-5 place-items-center rounded-full bg-primary-foreground/20 px-1.5 text-[11px]"
                         >
-                            {{ getRouteShortName(routeId) }}
-                        </button>
-                    </div>
-                </div>
-                <div
-                    ref="statsInfoRef"
-                    class="relative flex-shrink-0"
-                    @mouseenter="onStatsInfoEnter"
-                    @mouseleave="onStatsInfoLeave"
-                >
-                    <button
-                        type="button"
-                        class="flex gap-1.5 items-center px-3 py-1 h-9 text-sm font-semibold rounded-full border border-border/70 glass glow-accent-sm"
-                        :aria-label="refreshStatusText"
-                        :title="isTouchUi ? undefined : refreshStatusText"
-                        @click="onStatsInfoTap"
-                        @focus="onStatsInfoEnter"
-                        @blur="onStatsInfoLeave"
-                    >
-                        <span class="flex gap-2 items-center text-foreground">
-                            <span
-                                class="h-2 w-2 rounded-full bg-emerald-500 shadow-[0_0_6px_rgba(52,211,153,0.4)]"
-                            ></span>
-                            {{ onlineVehiclesCount }}
-                        </span>
-                        <span class="text-muted-foreground">|</span>
-                        <span class="text-foreground">
-                            {{ onlineRoutesCount }} routes
+                            {{ selectedRouteIds.length }}
                         </span>
                     </button>
                     <div
-                        v-if="statsInfoOpen"
-                        class="absolute top-full right-0 mt-2 min-w-44 rounded-lg border border-border bg-card/95 px-3 py-2 text-[11px] shadow-lg backdrop-blur"
+                        class="tabular flex min-w-0 flex-1 items-center gap-2 px-2 text-xs"
+                        role="status"
                     >
-                        <div class="text-foreground">{{ refreshStatusText }}</div>
-                        <div
-                            v-if="loadState === 'loading'"
-                            class="mt-1 text-muted-foreground"
-                        >
-                            loading...
-                        </div>
-                        <div
-                            v-if="loadState === 'error'"
-                            class="mt-1 text-destructive"
-                        >
-                            {{ errorMessage }}
-                        </div>
+                        <span
+                            class="live-dot"
+                            :class="{
+                                'is-error': liveStatus === 'error',
+                                'is-idle': liveStatus === 'idle',
+                            }"
+                        />
+                        <span v-if="liveStatus === 'error'" class="truncate text-destructive">
+                            Connection lost
+                        </span>
+                        <span v-else class="min-w-0 truncate">
+                            <span class="font-semibold text-foreground">{{ onlineVehiclesCount }}</span>
+                            <span class="text-muted-foreground"> live · {{ lastFetchLabel }}</span>
+                        </span>
                     </div>
+                    <button
+                        type="button"
+                        class="grid size-10 shrink-0 place-items-center rounded-xl text-muted-foreground transition hover:text-foreground active:bg-accent"
+                        :aria-label="isDark ? 'Switch to light theme' : 'Switch to dark theme'"
+                        @click="toggleTheme"
+                    >
+                        <Moon v-if="!isDark" class="size-[18px]" />
+                        <Sun v-else class="size-[18px]" />
+                    </button>
+                    <button
+                        type="button"
+                        class="grid size-10 shrink-0 place-items-center rounded-xl text-muted-foreground transition hover:text-foreground active:bg-accent"
+                        aria-label="Map settings"
+                        @click="debugOpen = true"
+                    >
+                        <Settings2 class="size-[18px]" />
+                    </button>
                 </div>
-                <button
-                    type="button"
-                    class="flex flex-shrink-0 justify-center items-center w-9 h-9 rounded-full border border-border/70 transition glass text-muted-foreground hover:text-foreground glow-accent-sm"
-                    :aria-label="isDark ? 'Switch to light' : 'Switch to dark'"
-                    :title="isDark ? 'Light mode' : 'Dark mode'"
-                    @click="toggleTheme"
-                >
-                    <Moon v-if="!isDark" class="w-4 h-4" />
-                    <Sun v-else class="w-4 h-4" />
-                </button>
-                <Dialog v-model:open="debugOpen">
-                    <DialogTrigger as-child>
-                        <button
-                            type="button"
-                            class="flex flex-shrink-0 justify-center items-center w-9 h-9 rounded-full border border-border/70 transition glass text-muted-foreground hover:text-foreground glow-accent-sm"
-                            aria-label="Open debug"
-                            title="Debug"
-                        >
-                            <Bug class="w-4 h-4" />
-                        </button>
-                    </DialogTrigger>
-                    <DialogContent class="max-w-sm glass-strong">
-                        <DialogHeader>
-                            <DialogTitle>Debug</DialogTitle>
-                        </DialogHeader>
-                        <div class="mt-4 space-y-3 text-xs">
-                            <label
-                                class="flex gap-2 items-center text-muted-foreground"
-                            >
-                                <Checkbox
-                                    :model-value="showAllVehicles"
-                                    @update:model-value="setShowAllVehicles"
-                                />
-                                <span>All vehicles</span>
-                            </label>
-                            <label
-                                class="flex gap-2 items-center text-muted-foreground"
-                            >
-                                <Checkbox
-                                    :model-value="showAllRoutes"
-                                    @update:model-value="setShowAllRoutes"
-                                />
-                                <span>All routes</span>
-                            </label>
-                            <label
-                                class="flex gap-2 items-center text-muted-foreground"
-                            >
-                                <Checkbox
-                                    :model-value="showStaleVehicles"
-                                    @update:model-value="
-                                        (val) =>
-                                            (showStaleVehicles = val === true)
-                                    "
-                                />
-                                <span>Show stale vehicles (60m+)</span>
-                            </label>
-                            <label
-                                class="flex gap-2 items-center text-muted-foreground"
-                            >
-                                <Checkbox
-                                    :model-value="showUnknownRoutes"
-                                    @update:model-value="
-                                        (val) =>
-                                            (showUnknownRoutes = val === true)
-                                    "
-                                />
-                                <span>Show unknown routes + vehicles</span>
-                            </label>
-                            <div class="grid grid-cols-2 gap-2">
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    @click="
-                                        downloadDataset('routes', routesUrl)
-                                    "
-                                >
-                                    routes.txt
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    class=""
-                                    @click="downloadDataset('trips', tripsUrl)"
-                                >
-                                    trips.txt
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    class=""
-                                    @click="
-                                        downloadDataset('shapes', shapesUrl)
-                                    "
-                                >
-                                    shapes.txt
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    class=""
-                                    @click="downloadDataset('stops', stopsUrl)"
-                                >
-                                    stops.txt
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    class=""
-                                    @click="
-                                        downloadDataset(
-                                            'stop_times',
-                                            stopTimesUrl,
-                                        )
-                                    "
-                                >
-                                    stop_times.txt
-                                </Button>
-                                <Button
-                                    size="sm"
-                                    variant="outline"
-                                    class=""
-                                    @click="downloadDataset('vehicles', apiUrl)"
-                                >
-                                    vehicles.txt
-                                </Button>
-                            </div>
-                        </div>
-                    </DialogContent>
-                </Dialog>
-            </div>
-            <div ref="mapEl" class="absolute inset-0 z-0"></div>
 
-            <div class="absolute top-16 right-3 z-1000 flex items-start gap-2">
+                <!-- Favourites -->
+                <div
+                    v-if="favoriteRouteIds.length > 0"
+                    class="scrollbar-hide pointer-events-auto -mx-3 flex max-w-[100vw] gap-1.5 overflow-x-auto px-3 pb-1 md:mx-0 md:max-w-full md:self-start md:px-0"
+                >
+                    <button
+                        type="button"
+                        class="glass glow-accent-sm grid size-9 shrink-0 place-items-center rounded-full transition active:scale-95"
+                        title="Toggle all favourites"
+                        aria-label="Toggle all favourites"
+                        @click="applyAllFavorites"
+                    >
+                        <Star class="size-4 fill-amber-400 text-amber-400" />
+                    </button>
+                    <button
+                        v-for="routeId in favoriteRouteIds"
+                        :key="routeId"
+                        type="button"
+                        class="glow-accent-sm flex h-9 min-w-9 shrink-0 items-center justify-center gap-1.5 rounded-full px-3 text-sm font-bold transition active:scale-95"
+                        :class="isRouteSelected(routeId) && !showAllRoutes ? '' : 'glass text-foreground'"
+                        :style="
+                            isRouteSelected(routeId) && !showAllRoutes
+                                ? routeBadgeStyle(routeId)
+                                : undefined
+                        "
+                        :title="`Show route ${getRouteShortName(routeId)}`"
+                        @click="openRouteFromFavorite(routeId)"
+                    >
+                        <span
+                            v-if="!(isRouteSelected(routeId) && !showAllRoutes)"
+                            class="size-2 rounded-full"
+                            :style="{ backgroundColor: routeBadgeStyle(routeId).backgroundColor }"
+                        />
+                        {{ getRouteShortName(routeId) }}
+                    </button>
+                </div>
+            </div>
+
+            <!-- Location (mobile: top right, under toolbar) -->
+            <div
+                class="absolute right-3 z-1000 flex items-start gap-2 md:hidden"
+                :class="favoriteRouteIds.length > 0 ? 'top-[124px]' : 'top-[80px]'"
+            >
                 <div
                     v-if="locationMessage"
                     role="status"
-                    class="max-w-56 rounded-lg border border-border/70 px-3 py-2 text-right text-xs text-foreground glass-strong glow-accent-sm"
+                    class="glass-strong glow-accent-sm max-w-56 rounded-xl px-3 py-2 text-xs text-foreground"
                 >
                     {{ locationMessage }}
                 </div>
                 <button
                     type="button"
-                    class="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-border/70 transition glass glow-accent-sm hover:text-foreground disabled:cursor-wait"
+                    class="map-btn size-11 disabled:cursor-wait"
                     :class="
                         locationState === 'success'
-                            ? 'text-blue-600 dark:text-blue-400'
+                            ? '!text-blue-600 dark:!text-blue-400'
                             : locationState === 'error'
-                              ? 'text-destructive'
-                              : 'text-muted-foreground'
+                              ? '!text-destructive'
+                              : ''
                     "
                     :disabled="locationState === 'loading'"
                     aria-label="Show my location"
-                    title="My location"
                     @click="focusUserLocation"
                 >
-                    <LoaderCircle
-                        v-if="locationState === 'loading'"
-                        class="w-4 h-4 animate-spin"
-                    />
-                    <LocateFixed v-else class="w-4 h-4" />
+                    <LoaderCircle v-if="locationState === 'loading'" class="size-[18px] animate-spin" />
+                    <LocateFixed v-else class="size-[18px]" />
                 </button>
             </div>
 
+            <!-- Map controls (desktop) -->
             <div
-                v-if="selectedVehicle"
-                class="absolute right-4 bottom-4 left-4 p-4 rounded-2xl transition-colors z-1000 md:left-auto md:right-4 md:w-80 xl:w-96 glass-strong glow-accent"
+                class="absolute bottom-8 z-1000 hidden flex-col items-end gap-2 transition-[right] duration-300 md:flex"
+                :class="desktopStopOpen && selectedStop ? 'right-[432px] xl:right-[452px]' : 'right-4'"
             >
-                <div v-if="selectedVehicle">
-                    <div class="flex justify-between items-center">
-                        <h2 class="text-base font-semibold text-foreground">
-                            Vehicle {{ selectedVehicle.label }}
-                        </h2>
-                        <div class="flex gap-2 items-center">
-                            <span class="text-xs text-muted-foreground">
-                                ID {{ selectedVehicle.id }}
-                            </span>
-                            <button
-                                type="button"
-                                class="rounded-full bg-foreground/10 px-2 py-1 text-[11px] font-semibold text-muted-foreground transition hover:bg-foreground/20 hover:text-foreground"
-                                @click="clearSelection"
-                            >
-                                Close
-                            </button>
-                        </div>
-                    </div>
+                <div class="flex items-center gap-2">
                     <div
-                        class="grid grid-cols-2 gap-2 mt-3 text-xs text-muted-foreground"
+                        v-if="locationMessage"
+                        role="status"
+                        class="glass-strong glow-accent-sm max-w-64 rounded-xl px-3 py-2 text-xs text-foreground"
                     >
-                        <div>
-                            Route:
-                            <span class="font-semibold text-foreground">
-                                {{
-                                    selectedVehicle.route_id
-                                        ? getRouteShortName(
-                                              selectedVehicle.route_id,
-                                          )
-                                        : "N/A"
-                                }}
-                            </span>
-                        </div>
-                        <div>
-                            Direction:
-                            <span class="font-semibold text-foreground">
-                                {{
-                                    getVehicleDirectionLabel(
-                                        selectedVehicle.trip_id,
-                                    )
-                                }}
-                            </span>
-                        </div>
-                        <div>
-                            Speed:
-                            <span class="font-semibold text-foreground">
-                                {{ selectedVehicle.speed }} km/h
-                            </span>
-                        </div>
-                        <div>
-                            Updated:
-                            <span class="font-semibold text-foreground">
-                                {{
-                                    formatRelativeTime(
-                                        selectedVehicle.timestamp,
-                                    )
-                                }}
-                            </span>
-                        </div>
-                        <div class="col-span-2">
-                            Route info:
-                            <span class="font-semibold text-foreground">
-                                {{
-                                    selectedVehicle.route_id
-                                        ? getRouteDescription(
-                                              selectedVehicle.route_id,
-                                          )
-                                        : "N/A"
-                                }}
-                            </span>
-                        </div>
-                        <div>
-                            Bike:
-                            <span class="font-semibold text-foreground">
-                                {{ selectedVehicle.bike_accessible }}
-                            </span>
-                        </div>
-                        <div>
-                            Wheelchair:
-                            <span class="font-semibold text-foreground">
-                                {{ selectedVehicle.wheelchair_accessible }}
-                            </span>
-                        </div>
+                        {{ locationMessage }}
                     </div>
+                    <button
+                        type="button"
+                        class="map-btn disabled:cursor-wait"
+                        :class="
+                            locationState === 'success'
+                                ? '!text-blue-600 dark:!text-blue-400'
+                                : locationState === 'error'
+                                  ? '!text-destructive'
+                                  : ''
+                        "
+                        :disabled="locationState === 'loading'"
+                        aria-label="Show my location"
+                        title="My location"
+                        @click="focusUserLocation"
+                    >
+                        <LoaderCircle v-if="locationState === 'loading'" class="size-[18px] animate-spin" />
+                        <LocateFixed v-else class="size-[18px]" />
+                    </button>
+                </div>
+                <div class="glass glow-accent-sm flex flex-col overflow-hidden rounded-full">
+                    <button
+                        type="button"
+                        class="grid size-10 place-items-center text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                        aria-label="Zoom in"
+                        title="Zoom in"
+                        @click="zoomIn"
+                    >
+                        <Plus class="size-[18px]" />
+                    </button>
+                    <div class="mx-2.5 h-px bg-border" />
+                    <button
+                        type="button"
+                        class="grid size-10 place-items-center text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                        aria-label="Zoom out"
+                        title="Zoom out"
+                        @click="zoomOut"
+                    >
+                        <Minus class="size-[18px]" />
+                    </button>
                 </div>
             </div>
 
-            <Drawer
-                v-model:open="mobileStopOpen"
-                v-model:active-snap-point="mobileStopSnapPoint"
-                :snap-points="[0.7, 1]"
+            <!-- Vehicle card -->
+            <Transition
+                enter-active-class="transition duration-200 ease-out"
+                enter-from-class="translate-y-3 opacity-0 md:translate-y-0 md:translate-x-3"
+                leave-active-class="transition duration-150 ease-in"
+                leave-to-class="translate-y-3 opacity-0 md:translate-y-0 md:translate-x-3"
             >
-                <DrawerContent
-                    v-if="selectedStop"
-                    class="!mt-0 !h-[100dvh] !max-h-[100dvh] glass-strong"
-                    :class="
-                        mobileStopSnapPoint === 1
-                            ? '!rounded-none'
-                            : '!rounded-t-lg'
-                    "
+                <div
+                    v-if="selectedVehicle"
+                    class="glass-strong glow-accent absolute inset-x-3 bottom-[max(0.75rem,env(safe-area-inset-bottom))] z-1000 rounded-2xl p-4 md:inset-x-auto md:top-4 md:right-4 md:bottom-auto md:w-[360px]"
+                    role="dialog"
+                    aria-label="Vehicle details"
                 >
-                    <DrawerHeader class="pb-4 border-b border-border">
-                        <div class="flex justify-between items-center">
-                            <DrawerTitle class="text-foreground">Stop Details</DrawerTitle>
-                            <DrawerClose as-child>
-                                <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    class="w-8 h-8 text-muted-foreground hover:text-foreground"
-                                >
-                                    <X class="w-4 h-4" />
-                                </Button>
-                            </DrawerClose>
+                    <div class="flex items-start gap-3">
+                        <div
+                            class="grid h-12 min-w-12 shrink-0 place-items-center rounded-xl px-2 text-lg font-bold tracking-tight shadow-sm"
+                            :style="routeBadgeStyle(selectedVehicle.route_id)"
+                        >
+                            {{
+                                isUnknownRouteId(selectedVehicle.route_id)
+                                    ? "?"
+                                    : getRouteShortName(selectedVehicle.route_id)
+                            }}
                         </div>
-                    </DrawerHeader>
-                    <div class="overflow-y-auto flex-1 p-4 themed-scroll">
+                        <div class="min-w-0 flex-1 pt-0.5">
+                            <div class="flex items-center gap-1.5 text-xs text-muted-foreground">
+                                <TramFront v-if="selectedVehicle.vehicle_type === 0" class="size-3.5" />
+                                <BusFront v-else class="size-3.5" />
+                                {{ selectedVehicle.vehicle_type === 0 ? "Tram" : "Bus" }}
+                                {{ selectedVehicle.label }}
+                            </div>
+                            <div class="mt-0.5 text-[15px] leading-snug font-semibold text-foreground">
+                                <template v-if="selectedVehicleTrip?.trip_headsign">
+                                    <span class="text-muted-foreground">to</span>
+                                    {{ selectedVehicleTrip.trip_headsign }}
+                                </template>
+                                <template v-else-if="isUnknownRouteId(selectedVehicle.route_id)">
+                                    Unknown route
+                                </template>
+                                <template v-else>
+                                    {{ getRouteDescription(selectedVehicle.route_id) }}
+                                </template>
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            class="-mt-1 -mr-1 grid size-8 shrink-0 place-items-center rounded-full text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                            aria-label="Close"
+                            @click="clearSelection"
+                        >
+                            <X class="size-4" />
+                        </button>
+                    </div>
+
+                    <div class="tabular mt-4 grid grid-cols-2 gap-2">
+                        <div class="rounded-xl bg-muted/70 px-3 py-2.5">
+                            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <Gauge class="size-3.5" /> Speed
+                            </div>
+                            <div class="mt-0.5 text-sm font-semibold">
+                                {{ selectedVehicle.speed ?? 0 }}
+                                <span class="font-normal text-muted-foreground">km/h</span>
+                            </div>
+                        </div>
+                        <div class="rounded-xl bg-muted/70 px-3 py-2.5">
+                            <div class="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                                <Clock class="size-3.5" /> Last signal
+                            </div>
+                            <div
+                                class="mt-0.5 text-sm font-semibold"
+                                :class="{
+                                    'text-amber-600 dark:text-amber-400':
+                                        getVehicleFreshness(selectedVehicle) === 'aging',
+                                    'text-destructive':
+                                        getVehicleFreshness(selectedVehicle) === 'stale',
+                                }"
+                            >
+                                {{ formatRelativeTime(selectedVehicle.timestamp) }}
+                            </div>
+                        </div>
+                    </div>
+
+                    <div
+                        v-if="selectedVehicleRoute?.route_long_name"
+                        class="mt-3 text-xs leading-relaxed text-muted-foreground"
+                    >
+                        {{ selectedVehicleRoute.route_long_name }}
+                    </div>
+
+                    <div
+                        v-if="
+                            isAccessible(selectedVehicle.wheelchair_accessible) ||
+                            isAccessible(selectedVehicle.bike_accessible)
+                        "
+                        class="mt-3 flex flex-wrap gap-1.5"
+                    >
+                        <span
+                            v-if="isAccessible(selectedVehicle.wheelchair_accessible)"
+                            class="inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2 py-1 text-[11px] font-medium text-blue-700 dark:text-blue-300"
+                        >
+                            <Accessibility class="size-3.5" /> Wheelchair
+                        </span>
+                        <span
+                            v-if="isAccessible(selectedVehicle.bike_accessible)"
+                            class="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-300"
+                        >
+                            <Bike class="size-3.5" /> Bikes allowed
+                        </span>
+                    </div>
+                </div>
+            </Transition>
+
+            <!-- Desktop stop panel -->
+            <Transition
+                enter-active-class="transition duration-200 ease-out"
+                enter-from-class="translate-x-4 opacity-0"
+                leave-active-class="transition duration-150 ease-in"
+                leave-to-class="translate-x-4 opacity-0"
+            >
+                <aside
+                    v-if="!isMobile && desktopStopOpen && selectedStop"
+                    class="glass-strong glow-accent absolute right-4 bottom-4 z-1000 flex max-h-[calc(100%-2rem)] w-[400px] flex-col overflow-hidden rounded-2xl xl:w-[420px]"
+                    aria-label="Stop details"
+                >
+                    <button
+                        type="button"
+                        class="absolute top-3.5 right-3.5 z-10 grid size-8 place-items-center rounded-full text-muted-foreground transition hover:bg-accent hover:text-foreground"
+                        aria-label="Close stop details"
+                        @click="desktopStopOpen = false"
+                    >
+                        <X class="size-4" />
+                    </button>
+                    <div class="themed-scroll min-h-0 flex-1 overflow-y-auto p-5">
                         <StopPanel
                             :stop="selectedStop"
-                            :stop-route-labels="
-                                getStopRouteLabels(selectedStop.stop_id)
-                            "
-                            :stop-route-ids="
-                                getStopRouteIds(selectedStop.stop_id)
-                            "
+                            :stop-route-labels="getStopRouteLabels(selectedStop.stop_id)"
+                            :stop-route-ids="getStopRouteIds(selectedStop.stop_id)"
                             :trip-count="getStopTripCount(selectedStop.stop_id)"
-                            :is-stop-all-active="
-                                isStopAllActive(selectedStop.stop_id)
-                            "
+                            :is-stop-all-active="isStopAllActive(selectedStop.stop_id)"
                             :show-all-routes="showAllRoutes"
                             :is-route-selected="isRouteSelected"
                             :get-route-short-name="getRouteShortName"
-                            :get-stop-location-type-label="
-                                getStopLocationTypeLabel
-                            "
+                            :get-route-color="getRouteColor"
+                            :get-stop-location-type-label="getStopLocationTypeLabel"
                             :on-apply-stop-routes="
                                 selectedStopId != null
                                     ? () => applyStopRoutes(selectedStopId!)
@@ -2302,20 +2354,139 @@ onBeforeUnmount(() => {
                             "
                             :on-toggle-stop-route="
                                 selectedStopId != null
-                                    ? (routeId: number) =>
-                                          toggleStopRoute(
-                                              routeId,
-                                              selectedStopId!,
-                                          )
+                                    ? (routeId: number) => toggleStopRoute(routeId, selectedStopId!)
                                     : () => {}
                             "
                             :analytics="getStopAnalytics(selectedStop.stop_id)"
                             :analytics-state="stopAnalyticsState"
                             :analytics-error="stopAnalyticsError"
                             :on-change-analytics-offset="changeStopAnalyticsOffset"
-                            :live-arrivals="
-                                getLiveStopArrivals(selectedStop.stop_id)
+                            :live-arrivals="getLiveStopArrivals(selectedStop.stop_id)"
+                            :live-arrivals-state="liveStopArrivalsState"
+                            :live-arrivals-error="liveStopArrivalsError"
+                            :ensure-visible-color="ensureVisibleColor"
+                        />
+                    </div>
+                </aside>
+            </Transition>
+
+            <!-- Mobile: routes drawer -->
+            <Drawer v-model:open="mobileRoutesOpen">
+                <DrawerContent class="h-[85dvh] !max-h-[85dvh] rounded-t-3xl border-0 bg-background">
+                    <DrawerHeader class="px-4 pt-3 pb-3 text-left">
+                        <div class="flex items-center justify-between gap-3">
+                            <div class="flex items-baseline gap-2">
+                                <DrawerTitle class="text-lg font-semibold tracking-tight">
+                                    Routes
+                                </DrawerTitle>
+                                <span v-if="routeSelectionLabel" class="text-sm text-muted-foreground">
+                                    {{ routeSelectionLabel }}
+                                </span>
+                            </div>
+                            <div class="flex items-center gap-1">
+                                <button
+                                    v-if="selectedRouteIds.length > 0"
+                                    type="button"
+                                    class="flex h-8 items-center gap-1 rounded-full px-3 text-xs font-medium text-muted-foreground transition active:bg-accent"
+                                    @click="resetRouteSelection"
+                                >
+                                    <RotateCcw class="size-3.5" />
+                                    Reset
+                                </button>
+                                <DrawerClose as-child>
+                                    <button
+                                        type="button"
+                                        class="grid size-8 place-items-center rounded-full bg-muted text-muted-foreground"
+                                        aria-label="Close"
+                                    >
+                                        <X class="size-4" />
+                                    </button>
+                                </DrawerClose>
+                            </div>
+                        </div>
+                        <div class="relative mt-3">
+                            <Search
+                                class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground/70"
+                            />
+                            <Input
+                                v-model="routeSearch"
+                                placeholder="Search route or destination"
+                                class="h-11 rounded-xl border-transparent bg-muted pl-9 text-base shadow-none focus-visible:bg-background"
+                            />
+                        </div>
+                        <DirectionFilter
+                            class="mt-3"
+                            :direction-filter="directionFilter"
+                            @change="directionFilter = $event"
+                        />
+                    </DrawerHeader>
+                    <div class="themed-scroll min-h-0 flex-1 overflow-y-auto px-2 pb-6">
+                        <RouteList
+                            id-prefix="mobile-"
+                            :routes="routes"
+                            :filtered-routes="filteredRoutes"
+                            :unknown-route-ids="unknownRouteIds"
+                            :is-touch-ui="isTouchUi"
+                            :is-route-selected="isRouteSelected"
+                            :is-route-favorite="isRouteFavorite"
+                            :toggle-route-selection="toggleRouteSelection"
+                            :toggle-favorite-route="toggleFavoriteRoute"
+                            :should-show-unknown-routes="shouldShowUnknownRoutes"
+                            :get-route-color="getRouteColor"
+                            :loading="routesLoadState === 'loading'"
+                        />
+                    </div>
+                </DrawerContent>
+            </Drawer>
+
+            <!-- Mobile: stop drawer -->
+            <Drawer
+                v-model:open="mobileStopOpen"
+                v-model:active-snap-point="mobileStopSnapPoint"
+                :snap-points="[0.7, 1]"
+            >
+                <DrawerContent
+                    v-if="selectedStop"
+                    class="!mt-0 !h-[100dvh] !max-h-[100dvh] border-0 bg-background"
+                    :class="mobileStopSnapPoint === 1 ? '!rounded-none' : '!rounded-t-3xl'"
+                >
+                    <DrawerTitle class="sr-only">{{ selectedStop.stop_name }}</DrawerTitle>
+                    <DrawerClose as-child>
+                        <button
+                            type="button"
+                            class="absolute top-6 right-4 z-10 grid size-8 place-items-center rounded-full bg-muted text-muted-foreground"
+                            aria-label="Close stop details"
+                        >
+                            <X class="size-4" />
+                        </button>
+                    </DrawerClose>
+                    <div class="themed-scroll min-h-0 flex-1 overflow-y-auto px-4 pt-3 pb-8">
+                        <StopPanel
+                            :stop="selectedStop"
+                            :stop-route-labels="getStopRouteLabels(selectedStop.stop_id)"
+                            :stop-route-ids="getStopRouteIds(selectedStop.stop_id)"
+                            :trip-count="getStopTripCount(selectedStop.stop_id)"
+                            :is-stop-all-active="isStopAllActive(selectedStop.stop_id)"
+                            :show-all-routes="showAllRoutes"
+                            :is-route-selected="isRouteSelected"
+                            :get-route-short-name="getRouteShortName"
+                            :get-route-color="getRouteColor"
+                            :get-stop-location-type-label="getStopLocationTypeLabel"
+                            :on-apply-stop-routes="
+                                selectedStopId != null
+                                    ? () => applyStopRoutes(selectedStopId!)
+                                    : () => {}
                             "
+                            :on-toggle-stop-route="
+                                selectedStopId != null
+                                    ? (routeId: number) => toggleStopRoute(routeId, selectedStopId!)
+                                    : () => {}
+                            "
+                            :analytics="getStopAnalytics(selectedStop.stop_id)"
+                            :analytics-state="stopAnalyticsState"
+                            :analytics-error="stopAnalyticsError"
+                            :on-change-analytics-offset="changeStopAnalyticsOffset"
+                            :live-arrivals="getLiveStopArrivals(selectedStop.stop_id)"
                             :live-arrivals-state="liveStopArrivalsState"
                             :live-arrivals-error="liveStopArrivalsError"
                             :ensure-visible-color="ensureVisibleColor"
@@ -2323,139 +2494,75 @@ onBeforeUnmount(() => {
                     </div>
                 </DrawerContent>
             </Drawer>
-
-            <Dialog v-model:open="desktopStopOpen">
-                <DialogContent
-                    v-if="selectedStop"
-                    no-overlay
-                    class="hidden right-4 bottom-4 top-auto left-auto w-80 translate-x-0 translate-y-0 md:block xl:w-96 glass-strong glow-accent"
-                >
-                    <DialogHeader>
-                        <DialogTitle>Stop details</DialogTitle>
-                        <button
-                            type="button"
-                            class="absolute top-4 right-4 transition text-muted-foreground hover:text-foreground"
-                            @click="clearSelection"
-                        >
-                            <X class="w-4 h-4" />
-                        </button>
-                    </DialogHeader>
-                    <StopPanel
-                        class="mt-2"
-                        :stop="selectedStop"
-                        :stop-route-labels="
-                            getStopRouteLabels(selectedStop.stop_id)
-                        "
-                        :stop-route-ids="getStopRouteIds(selectedStop.stop_id)"
-                        :trip-count="getStopTripCount(selectedStop.stop_id)"
-                        :is-stop-all-active="
-                            isStopAllActive(selectedStop.stop_id)
-                        "
-                        :show-all-routes="showAllRoutes"
-                        :is-route-selected="isRouteSelected"
-                        :get-route-short-name="getRouteShortName"
-                        :get-stop-location-type-label="getStopLocationTypeLabel"
-                        :on-apply-stop-routes="
-                            selectedStopId != null
-                                ? () => applyStopRoutes(selectedStopId!)
-                                : () => {}
-                        "
-                        :on-toggle-stop-route="
-                            selectedStopId != null
-                                ? (routeId: number) =>
-                                      toggleStopRoute(routeId, selectedStopId!)
-                                : () => {}
-                        "
-                        :analytics="getStopAnalytics(selectedStop.stop_id)"
-                        :analytics-state="stopAnalyticsState"
-                        :analytics-error="stopAnalyticsError"
-                        :on-change-analytics-offset="changeStopAnalyticsOffset"
-                        :live-arrivals="getLiveStopArrivals(selectedStop.stop_id)"
-                        :live-arrivals-state="liveStopArrivalsState"
-                        :live-arrivals-error="liveStopArrivalsError"
-                        :ensure-visible-color="ensureVisibleColor"
-                    />
-                </DialogContent>
-            </Dialog>
         </div>
+
+        <!-- Settings -->
+        <Dialog v-model:open="debugOpen">
+            <DialogContent class="max-w-sm gap-0 rounded-2xl p-0 sm:max-w-sm">
+                <DialogHeader class="px-5 pt-5 pb-3">
+                    <DialogTitle class="text-base">Map settings</DialogTitle>
+                </DialogHeader>
+                <div class="divide-y divide-border px-5">
+                    <label class="flex cursor-pointer items-center justify-between gap-4 py-3 text-sm">
+                        <span>
+                            All vehicles
+                            <span class="block text-xs text-muted-foreground">Ignore route selection for vehicles</span>
+                        </span>
+                        <Switch :model-value="showAllVehicles" @update:model-value="setShowAllVehicles" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 py-3 text-sm">
+                        <span>
+                            All route lines
+                            <span class="block text-xs text-muted-foreground">Draw every route on the map</span>
+                        </span>
+                        <Switch :model-value="showAllRoutes" @update:model-value="setShowAllRoutes" />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 py-3 text-sm">
+                        <span>
+                            Stale vehicles
+                            <span class="block text-xs text-muted-foreground">No signal for 60+ minutes</span>
+                        </span>
+                        <Switch
+                            :model-value="showStaleVehicles"
+                            @update:model-value="(val: boolean) => (showStaleVehicles = val)"
+                        />
+                    </label>
+                    <label class="flex cursor-pointer items-center justify-between gap-4 py-3 text-sm">
+                        <span>
+                            Unknown routes
+                            <span class="block text-xs text-muted-foreground">Vehicles with no matching route</span>
+                        </span>
+                        <Switch
+                            :model-value="showUnknownRoutes"
+                            @update:model-value="(val: boolean) => (showUnknownRoutes = val)"
+                        />
+                    </label>
+                </div>
+                <div class="mt-2 border-t border-border bg-muted/50 px-5 pt-3 pb-5">
+                    <div class="text-[11px] font-semibold tracking-wider text-muted-foreground uppercase">
+                        Raw data
+                    </div>
+                    <div class="mt-2 grid grid-cols-3 gap-1.5">
+                        <Button
+                            v-for="item in [
+                                { name: 'routes', url: routesUrl },
+                                { name: 'trips', url: tripsUrl },
+                                { name: 'shapes', url: shapesUrl },
+                                { name: 'stops', url: stopsUrl },
+                                { name: 'stop_times', url: stopTimesUrl },
+                                { name: 'vehicles', url: apiUrl },
+                            ]"
+                            :key="item.name"
+                            size="sm"
+                            variant="outline"
+                            class="h-8 bg-background font-mono text-[11px]"
+                            @click="downloadDataset(item.name, item.url)"
+                        >
+                            {{ item.name }}
+                        </Button>
+                    </div>
+                </div>
+            </DialogContent>
+        </Dialog>
     </section>
 </template>
-
-<style scoped>
-:global(.leaflet-container) {
-    font-family: "Montserrat", sans-serif;
-}
-
-:global(.vehicle-icon) {
-    background: transparent;
-    border: none;
-    overflow: visible;
-}
-
-:global(.vehicle-marker) {
-    position: relative;
-    display: block;
-    width: 16px;
-    height: 16px;
-    transform: rotate(var(--vehicle-rotation));
-    transform-origin: 50% 50%;
-}
-
-:global(.vehicle-marker.is-unknown) {
-    transform: none;
-}
-
-:global(.vehicle-marker.is-selected .vehicle-dot) {
-    box-shadow:
-        0 0 10px rgba(0, 0, 0, 0.35),
-        0 0 0 3px rgba(0, 0, 0, 0.2);
-}
-
-:global(.vehicle-marker.is-selected .vehicle-arrow) {
-    filter: drop-shadow(0 0 6px rgba(0, 0, 0, 0.3));
-}
-
-:global(.vehicle-arrow) {
-    position: absolute;
-    left: 50%;
-    top: -8px;
-    width: 0;
-    height: 0;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-bottom: 10px solid var(--vehicle-color);
-    transform: translateX(-50%);
-    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5));
-}
-
-:global(.vehicle-marker.is-unknown .vehicle-arrow) {
-    opacity: 0;
-}
-
-:global(.vehicle-dot) {
-    position: absolute;
-    left: 50%;
-    top: 50%;
-    transform: translate(-50%, -50%);
-    display: block;
-    width: 14px;
-    height: 14px;
-    border-radius: 999px;
-    border: 2px solid white;
-    background: var(--vehicle-color);
-    box-shadow: 0 4px 8px rgba(0, 0, 0, 0.3);
-}
-
-:global(.dark .vehicle-dot) {
-    border-color: rgba(255, 255, 255, 0.35);
-    box-shadow: 0 0 8px rgba(0, 0, 0, 0.4), 0 0 4px var(--vehicle-color);
-}
-
-.scrollbar-hide::-webkit-scrollbar {
-    display: none;
-}
-.scrollbar-hide {
-    -ms-overflow-style: none;
-    scrollbar-width: none;
-}
-</style>

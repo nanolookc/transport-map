@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { Star } from "lucide-vue-next";
+import { Check, Star } from "lucide-vue-next";
+import { readableTextOn } from "@/lib/utils";
 
 type Route = {
     route_id: number;
@@ -24,155 +25,148 @@ const props = defineProps<{
     toggleFavoriteRoute: (routeId: number) => void;
     idPrefix?: string;
     shouldShowUnknownRoutes: boolean;
+    getRouteColor?: (routeId: number) => string;
+    loading?: boolean;
 }>();
 
 const toggleRoute = (routeId: number) => {
     props.toggleRouteSelection(routeId, !props.isRouteSelected(routeId));
 };
+
+const badgeStyle = (route: Route) => {
+    const bg =
+        props.getRouteColor?.(route.route_id) ??
+        (route.route_color
+            ? route.route_color.startsWith("#")
+                ? route.route_color
+                : `#${route.route_color}`
+            : "#1f2430");
+    return { backgroundColor: bg, color: readableTextOn(bg) };
+};
 </script>
 
 <template>
-    <div class="flex flex-col gap-2">
-        <div
-            v-if="routes.length === 0"
-            class="px-3 py-6 text-xs text-center text-muted-foreground"
-        >
-            No routes loaded yet.
-        </div>
+    <div class="flex flex-col gap-0.5">
+        <template v-if="routes.length === 0">
+            <div
+                v-if="loading"
+                class="flex flex-col gap-1.5 px-2 pt-1"
+                aria-hidden="true"
+            >
+                <div v-for="n in 8" :key="n" class="flex items-center gap-3 py-1.5">
+                    <div class="size-10 animate-pulse rounded-xl bg-muted" />
+                    <div class="h-3 flex-1 animate-pulse rounded bg-muted" :style="{ maxWidth: `${50 + ((n * 37) % 40)}%` }" />
+                </div>
+            </div>
+            <div v-else class="px-3 py-10 text-center text-sm text-muted-foreground">
+                No routes loaded yet.
+            </div>
+        </template>
         <div
             v-else-if="filteredRoutes.length === 0"
-            class="px-3 py-6 text-xs text-center text-muted-foreground"
+            class="px-3 py-10 text-center text-sm text-muted-foreground"
         >
-            No matching routes.
+            Nothing matches your search.
         </div>
-        <button
+
+        <div
             v-for="route in filteredRoutes"
             :key="route.route_id"
-            type="button"
-            class="route-item flex relative gap-3 items-center px-0 py-0 text-left rounded-xl border border-transparent transition-all duration-200 group"
-            :class="[
+            role="button"
+            tabindex="0"
+            :aria-pressed="isRouteSelected(route.route_id)"
+            class="group relative flex cursor-pointer items-center gap-3 rounded-xl px-2 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            :class="
                 isRouteSelected(route.route_id)
-                    ? 'bg-primary/10 dark:bg-primary/15 border-primary/20 shadow-sm'
+                    ? 'bg-accent'
                     : !isTouchUi
-                      ? 'hover:bg-foreground/[0.04]'
-                      : '',
-                isRouteFavorite(route.route_id) && !isRouteSelected(route.route_id)
-                    ? 'bg-primary/[0.03]'
-                    : '',
-            ]"
+                      ? 'hover:bg-accent/60'
+                      : 'active:bg-accent/60'
+            "
             @click="toggleRoute(route.route_id)"
+            @keydown.enter.prevent="toggleRoute(route.route_id)"
+            @keydown.space.prevent="toggleRoute(route.route_id)"
         >
-            <!-- Route number badge -->
             <div
-                class="flex justify-center items-center px-2 h-10 text-sm font-extrabold text-white rounded-xl shadow-sm min-w-10 shrink-0"
-                :style="{ backgroundColor: route.route_color ? (route.route_color.startsWith('#') ? route.route_color : '#' + route.route_color) : 'var(--primary)' }"
+                class="relative grid h-10 min-w-10 shrink-0 place-items-center rounded-xl px-1.5 text-[13px] font-bold tracking-tight"
+                :style="badgeStyle(route)"
             >
                 {{ route.route_short_name }}
+                <span
+                    v-if="isRouteSelected(route.route_id)"
+                    class="absolute -right-1 -bottom-1 grid size-4 place-items-center rounded-full bg-primary text-primary-foreground ring-2 ring-sidebar"
+                >
+                    <Check class="size-2.5" stroke-width="3.5" />
+                </span>
             </div>
 
-            <!-- Route name with marquee -->
-            <div class="overflow-hidden flex-1 min-w-0">
+            <div class="min-w-0 flex-1">
                 <div
-                    class="text-sm leading-tight whitespace-nowrap route-name"
-                    :class="isRouteSelected(route.route_id)
-                        ? 'text-foreground font-semibold'
-                        : !isTouchUi
-                          ? 'font-medium group-hover:text-foreground/80'
-                          : 'font-medium'"
+                    class="line-clamp-2 text-[13px] leading-snug"
+                    :class="
+                        isRouteSelected(route.route_id)
+                            ? 'font-semibold text-foreground'
+                            : 'font-medium text-foreground/85'
+                    "
                 >
-                    <span class="route-name-inner">{{ route.route_long_name }}</span>
+                    {{ route.route_long_name || route.route_desc || `Route ${route.route_short_name}` }}
                 </div>
             </div>
 
-            <!-- Favorite star -->
             <button
                 type="button"
-                class="p-2 rounded-lg transition-all duration-200 shrink-0"
+                class="grid size-8 shrink-0 place-items-center rounded-lg transition"
                 :class="[
                     isRouteFavorite(route.route_id)
-                        ? 'opacity-100 text-primary'
+                        ? 'text-amber-400'
                         : isTouchUi
-                          ? 'opacity-100 text-muted-foreground'
-                          : 'opacity-0 group-hover:opacity-50 text-muted-foreground hover:text-primary hover:opacity-100',
+                          ? 'text-muted-foreground/40'
+                          : 'text-muted-foreground/0 group-hover:text-muted-foreground/60 hover:!text-amber-400 focus-visible:text-muted-foreground',
                 ]"
+                :aria-label="
+                    isRouteFavorite(route.route_id)
+                        ? `Remove ${route.route_short_name} from favourites`
+                        : `Add ${route.route_short_name} to favourites`
+                "
+                :aria-pressed="isRouteFavorite(route.route_id)"
                 @click.stop="toggleFavoriteRoute(route.route_id)"
-                :aria-label="`Toggle favorite for ${route.route_short_name}`"
+                @keydown.enter.stop
+                @keydown.space.stop
             >
                 <Star
-                    class="w-4 h-4"
-                    :class="isRouteFavorite(route.route_id) ? 'fill-primary' : ''"
+                    class="size-4"
+                    :class="isRouteFavorite(route.route_id) ? 'fill-amber-400' : ''"
                 />
             </button>
-        </button>
-
-        <!-- Unknown routes separator -->
-        <div
-            v-if="shouldShowUnknownRoutes && unknownRouteIds.length > 0"
-            class="my-2 border-t border-border/50"
-        />
-        <div
-            v-if="shouldShowUnknownRoutes && unknownRouteIds.length > 0"
-            class="px-3 py-1 text-[10px] font-bold text-muted-foreground/50 uppercase tracking-widest"
-        >
-            Unknown
         </div>
-        <button
-            v-if="shouldShowUnknownRoutes"
-            v-for="routeId in unknownRouteIds"
-            :key="`unknown-${routeId}`"
-            type="button"
-            class="flex relative gap-2.5 items-center px-2.5 py-2 text-left rounded-xl border border-transparent transition-all duration-200 group"
-            :class="isRouteSelected(routeId)
-                ? 'bg-primary/10 dark:bg-primary/15 border-primary/20 shadow-sm'
-                : !isTouchUi
-                  ? 'hover:bg-foreground/[0.04]'
-                  : ''"
-            @click="toggleRoute(routeId)"
-        >
+
+        <template v-if="shouldShowUnknownRoutes && unknownRouteIds.length > 0">
             <div
-                class="flex justify-center items-center px-2 h-10 text-sm font-extrabold text-white rounded-xl min-w-10 bg-muted-foreground/60 shrink-0"
+                class="mt-3 px-2 pb-1 text-[11px] font-semibold tracking-wider text-muted-foreground uppercase"
             >
-                {{ routeId }}
+                Unknown routes
             </div>
-            <div class="flex-1 min-w-0">
-                <div class="text-sm text-muted-foreground/60">
-                    Unknown route
+            <button
+                v-for="routeId in unknownRouteIds"
+                :key="`unknown-${routeId}`"
+                type="button"
+                class="flex items-center gap-3 rounded-xl px-2 py-1.5 text-left transition-colors"
+                :class="
+                    isRouteSelected(routeId)
+                        ? 'bg-accent'
+                        : !isTouchUi
+                          ? 'hover:bg-accent/60'
+                          : ''
+                "
+                @click="toggleRoute(routeId)"
+            >
+                <div
+                    class="grid h-10 min-w-10 shrink-0 place-items-center rounded-xl border border-dashed border-muted-foreground/40 px-1.5 text-[13px] font-bold text-muted-foreground"
+                >
+                    {{ routeId }}
                 </div>
-            </div>
-        </button>
+                <div class="text-[13px] text-muted-foreground">Not in schedule</div>
+            </button>
+        </template>
     </div>
 </template>
-
-<style scoped>
-.route-name {
-    mask-image: linear-gradient(to right, black 85%, transparent 100%);
-    -webkit-mask-image: linear-gradient(to right, black 85%, transparent 100%);
-}
-
-@media (hover: hover) and (pointer: fine) {
-    .route-item:hover .route-name .route-name-inner {
-        display: inline-block;
-        animation: marquee 4s linear infinite;
-        animation-delay: 0.3s;
-    }
-
-    .route-item:hover .route-name {
-        mask-image: none;
-        -webkit-mask-image: none;
-    }
-}
-
-@keyframes marquee {
-    0% {
-        transform: translateX(0);
-    }
-    100% {
-        transform: translateX(-50%);
-    }
-}
-
-/* Only animate if text actually overflows */
-.route-name .route-name-inner {
-    animation: none;
-}
-</style>
