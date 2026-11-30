@@ -7,4 +7,7 @@ RUN bun install --frozen-lockfile
 
 COPY . .
 
+# Hour-of-day buckets (ETA stats, night polling, day boundaries) are local time.
+ENV TZ=Europe/Bucharest
+
 CMD ["bun", "./backend/server.ts"]

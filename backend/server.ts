@@ -201,6 +201,7 @@ const RETENTION_DAYS = 30;
 const STOP_RADIUS_METERS = 50;
 const STOP_EXIT_RADIUS_METERS = 60;
 const LIVE_STALE_AFTER_MS = 2 * 60 * 1000;
+const LIVE_MAX_FIX_LAG_MS = 2 * 60 * 1000;
 const LIVE_OFF_ROUTE_METERS = 150;
 const LIVE_TERMINAL_RADIUS_METERS = 120;
 const LIVE_TERMINAL_PROGRESS_METERS = 220;
@@ -884,6 +885,7 @@ const getRecentProgressSpeedMps = (
   tripId: string | null,
   progressMeters: number | null,
   now: Date,
+  vehicleTimestamp: Date | null,
 ) => {
   if (!tripId || progressMeters === null) return null;
   const history = vehicleProgressHistoryById.get(vehicleId) ?? [];
@@ -897,8 +899,12 @@ const getRecentProgressSpeedMps = (
     .sort((a, b) => a.fetchedAt.getTime() - b.fetchedAt.getTime());
   const previous = candidates[0];
   if (!previous || previous.progressMeters === null) return null;
+  // Positions are as of the GPS fix, not as of our fetch; fetch spacing and GPS
+  // lag drift apart, so measure elapsed time between fixes when we have them.
   const elapsedSeconds =
-    (now.getTime() - previous.fetchedAt.getTime()) / 1000;
+    vehicleTimestamp && previous.vehicleTimestamp
+      ? (vehicleTimestamp.getTime() - previous.vehicleTimestamp.getTime()) / 1000
+      : (now.getTime() - previous.fetchedAt.getTime()) / 1000;
   if (elapsedSeconds < 20) return null;
   const progressDelta = progressMeters - previous.progressMeters;
   if (progressDelta <= 0) return null;
@@ -1195,6 +1201,7 @@ const classifyLiveVehicleState = (
     vehicle.trip_id,
     projection.progressMeters,
     fetchedAt,
+    vehicleTimestamp,
   );
   const effectiveSpeedMps =
     progressSpeedMps !== null &&
@@ -1795,6 +1802,22 @@ const getLatestVehiclesForLive = async () => {
   };
 };
 
+// Neighbouring buckets to try when the exact (day type, hour) bucket has too
+// few samples. Backtest (backend/scripts/eta-backtest.ts) on 7 held-out days:
+// coverage 95% -> 99.5% for 0-5 min ahead with the same error.
+const SEGMENT_BUCKET_FALLBACK: Array<{ hourDelta: number; otherDayType: boolean }> = [
+  { hourDelta: 0, otherDayType: false },
+  { hourDelta: -1, otherDayType: false },
+  { hourDelta: 1, otherDayType: false },
+  { hourDelta: 0, otherDayType: true },
+  { hourDelta: -1, otherDayType: true },
+  { hourDelta: 1, otherDayType: true },
+  { hourDelta: -2, otherDayType: false },
+  { hourDelta: 2, otherDayType: false },
+];
+
+// Hours and weekdays here must be Europe/Bucharest, the same buckets the SQL in
+// refreshSegmentTravelStats uses. The backend image sets TZ accordingly.
 const getSegmentStatForTime = (
   routeId: number,
   directionId: number,
@@ -1804,16 +1827,20 @@ const getSegmentStatForTime = (
 ) => {
   const dayType = getDayType(at);
   const hourOfDay = at.getHours();
-  return segmentStatsByKey.get(
-    getSegmentStatsKey(
-      routeId,
-      directionId,
-      fromStopId,
-      toStopId,
-      dayType,
-      hourOfDay,
-    ),
-  );
+  for (const { hourDelta, otherDayType } of SEGMENT_BUCKET_FALLBACK) {
+    const stat = segmentStatsByKey.get(
+      getSegmentStatsKey(
+        routeId,
+        directionId,
+        fromStopId,
+        toStopId,
+        otherDayType ? (dayType === "weekend" ? "weekday" : "weekend") : dayType,
+        (hourOfDay + hourDelta + 24) % 24,
+      ),
+    );
+    if (stat) return stat;
+  }
+  return undefined;
 };
 
 const computeStrictEtaToStop = ({
@@ -1848,15 +1875,6 @@ const computeStrictEtaToStop = ({
       missingSegment: null,
     };
   }
-  if (!state.effectiveSpeedMps) {
-    return {
-      etaSeconds: null,
-      arrivalAt: null,
-      reason: "not enough live progress samples for strict ETA",
-      missingSegment: null,
-    };
-  }
-
   const currentIndex = projections.findIndex(
     (projection) => projection.shapeDistanceMeters >= state.progressMeters,
   );
@@ -1883,13 +1901,83 @@ const computeStrictEtaToStop = ({
     };
   }
 
+  // The position is as of the GPS fix, typically ~30s (p90 ~55s) before our
+  // fetch. Count from the fix so that lag does not inflate the ETA.
+  const fixLagMs =
+    state.vehicleTimestamp === null
+      ? null
+      : fetchedAt.getTime() - state.vehicleTimestamp.getTime();
+  const positionAt =
+    fixLagMs !== null && fixLagMs >= 0 && fixLagMs <= LIVE_MAX_FIX_LAG_MS
+      ? state.vehicleTimestamp!
+      : fetchedAt;
+
   const nextStop = projections[nextStopIndex]!;
-  let etaSeconds = Math.max(
+  const toNextStopMeters = Math.max(
     0,
-    (nextStop.shapeDistanceMeters - state.progressMeters) /
-      state.effectiveSpeedMps,
+    nextStop.shapeDistanceMeters - state.progressMeters,
   );
-  let cursorTime = new Date(fetchedAt.getTime() + etaSeconds * 1000);
+  let etaSeconds: number;
+  if (state.effectiveSpeedMps) {
+    etaSeconds = toNextStopMeters / state.effectiveSpeedMps;
+  } else {
+    // Stopped (lights, traffic) or too few samples for a speed: take the
+    // remaining share of the usual time for the segment we are on.
+    const previousStop = nextStopIndex > 0 ? projections[nextStopIndex - 1] : undefined;
+    const currentSegment =
+      previousStop &&
+      getSegmentStatForTime(
+        routeId,
+        directionId,
+        previousStop.stopId,
+        nextStop.stopId,
+        positionAt,
+      );
+    const segmentMeters = previousStop
+      ? nextStop.shapeDistanceMeters - previousStop.shapeDistanceMeters
+      : 0;
+    if (!currentSegment || segmentMeters <= 0) {
+      return {
+        etaSeconds: null,
+        arrivalAt: null,
+        reason: "no live speed and no history for the current segment",
+        missingSegment: null,
+      };
+    }
+    etaSeconds =
+      currentSegment.p50Seconds * Math.min(1, toNextStopMeters / segmentMeters);
+  }
+  let cursorTime = new Date(positionAt.getTime() + etaSeconds * 1000);
+
+  // ~20% of stop-to-stop segments have no history at all: with 15s polling a
+  // bus can pass a 50m stop zone between two fixes, and the stats only pair
+  // consecutive stops. Bridge such a segment by its length at this trip's
+  // usual pace, instead of dropping the whole ETA.
+  let tripPaceSecondsPerMeter: number | null | undefined;
+  const getTripPace = () => {
+    if (tripPaceSecondsPerMeter !== undefined) return tripPaceSecondsPerMeter;
+    let seconds = 0;
+    let meters = 0;
+    for (let index = 0; index + 1 < projections.length; index += 1) {
+      const from = projections[index]!;
+      const to = projections[index + 1]!;
+      const length = to.shapeDistanceMeters - from.shapeDistanceMeters;
+      if (length <= 0) continue;
+      const stat = getSegmentStatForTime(routeId, directionId, from.stopId, to.stopId, cursorTime);
+      if (!stat) continue;
+      seconds += stat.p50Seconds;
+      meters += length;
+    }
+    tripPaceSecondsPerMeter = meters >= 1_000 ? seconds / meters : null;
+    return tripPaceSecondsPerMeter;
+  };
+  let estimatedSegments = 0;
+  let firstMissingSegment: {
+    fromStopId: number;
+    toStopId: number;
+    dayType: string;
+    hourOfDay: number;
+  } | null = null;
 
   for (let index = nextStopIndex; index < targetIndex; index += 1) {
     const fromStop = projections[index]!;
@@ -1901,31 +1989,47 @@ const computeStrictEtaToStop = ({
       toStop.stopId,
       cursorTime,
     );
-    if (!stat) {
-      return {
-        etaSeconds: null,
-        arrivalAt: null,
-        reason: "missing strict historical segment stats for this time bucket",
-        missingSegment: {
-          fromStopId: fromStop.stopId,
-          toStopId: toStop.stopId,
-          dayType: getDayType(cursorTime),
-          hourOfDay: cursorTime.getHours(),
-        },
+    let segmentSeconds = stat?.p50Seconds ?? null;
+    if (segmentSeconds === null) {
+      firstMissingSegment ??= {
+        fromStopId: fromStop.stopId,
+        toStopId: toStop.stopId,
+        dayType: getDayType(cursorTime),
+        hourOfDay: cursorTime.getHours(),
       };
+      const pace = getTripPace();
+      const length = toStop.shapeDistanceMeters - fromStop.shapeDistanceMeters;
+      if (pace === null || length < 0) {
+        return {
+          etaSeconds: null,
+          arrivalAt: null,
+          reason: "missing segment history and no trip pace to bridge it",
+          missingSegment: firstMissingSegment,
+          estimatedSegments,
+        };
+      }
+      segmentSeconds = length * pace;
+      estimatedSegments += 1;
     }
-    etaSeconds += stat.p50Seconds;
-    cursorTime = new Date(fetchedAt.getTime() + etaSeconds * 1000);
+    etaSeconds += segmentSeconds;
+    cursorTime = new Date(positionAt.getTime() + etaSeconds * 1000);
   }
 
-  const roundedEtaSeconds = Math.round(etaSeconds);
+  const roundedEtaSeconds = Math.max(
+    0,
+    Math.round((cursorTime.getTime() - fetchedAt.getTime()) / 1000),
+  );
   return {
     etaSeconds: roundedEtaSeconds,
     arrivalAt: new Date(
       fetchedAt.getTime() + roundedEtaSeconds * 1000,
     ).toISOString(),
-    reason: "strict ETA from live progress and historical stop segments",
-    missingSegment: null,
+    reason:
+      estimatedSegments > 0
+        ? `ETA from live progress and stop segment history; ${estimatedSegments} segment(s) without history estimated from trip pace`
+        : "strict ETA from live progress and historical stop segments",
+    missingSegment: firstMissingSegment,
+    estimatedSegments,
   };
 };
 
@@ -2036,15 +2140,16 @@ const buildLiveStopArrivals = async (stopId: number) => {
       etaSeconds = strictEta.etaSeconds;
       arrivalAt = strictEta.arrivalAt;
       reason = strictEta.reason;
-    } else if (state.status === "moving") {
+    } else if (
+      state.status === "moving" ||
+      state.status === "stopped_on_route"
+    ) {
       etaSeconds = strictEta.etaSeconds;
       arrivalAt = strictEta.arrivalAt;
       reason = strictEta.reason;
     } else if (state.status === "waiting_at_terminal") {
       reason =
         "vehicle is waiting at the origin terminal; ETA starts after departure";
-    } else if (state.status === "stopped_on_route") {
-      reason = "vehicle is stopped on route; ETA is temporarily unavailable";
     }
 
     const routeInfo = routeInfoById.get(routeId);
@@ -2061,7 +2166,11 @@ const buildLiveStopArrivals = async (stopId: number) => {
       distanceMeters: Math.round(normalizedRemainingMeters),
       status,
       confidence:
-        etaSeconds === null && status !== "arriving" ? "low" : state.confidence,
+        etaSeconds === null && status !== "arriving"
+          ? "low"
+          : (strictEta.estimatedSegments ?? 0) > 0 && state.confidence === "high"
+            ? "medium"
+            : state.confidence,
       reason,
       vehicleTimestamp: state.vehicleTimestamp?.toISOString() ?? null,
       fetchedAt: latest.fetchedAt.toISOString(),
