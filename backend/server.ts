@@ -4,6 +4,7 @@ import type { AnyPgTable } from "drizzle-orm/pg-core";
 import {
   buildAlignedPredictionMinutes,
   buildAlignedPredictionSlots,
+  clusterDepartureMinutes,
   looksScheduled,
 } from "./predictions";
 import {
@@ -2213,12 +2214,9 @@ const loadUsualDepartures = async (now = new Date()) => {
             .filter((day) => getDayType(new Date(`${day}T12:00:00`)) === dayType)
             .slice(0, 4);
     if (chosen.length < PREDICTION_MIN_SAME_WEEKDAY_DAYS) return;
-    const slots = buildAlignedPredictionSlots(chosen.map((day) => days.get(day)!));
-    if (!looksScheduled(slots)) return;
-    next.set(
-      key,
-      slots.filter((slot) => slot.samples.length >= 2).map((slot) => slot.minute),
-    );
+    const dayValues = chosen.map((day) => days.get(day)!);
+    if (!looksScheduled(buildAlignedPredictionSlots(dayValues))) return;
+    next.set(key, clusterDepartureMinutes(dayValues));
   });
   usualDeparturesByKey = next;
   usualDeparturesDayKey = localDateKey(now);

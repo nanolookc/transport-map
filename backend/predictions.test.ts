@@ -43,3 +43,17 @@ test("a frequent service whose minutes drift does not look scheduled", () => {
   );
   expect(looksScheduled(buildAlignedPredictionSlots(days))).toBe(false);
 });
+
+import { clusterDepartureMinutes } from "./predictions";
+
+test("usual departures keep runs missing from some days and do not merge neighbours", () => {
+  // Route 401, Mondays: 10:16 every day, 10:11 once, 10:48 on two of four days.
+  const t = (h: number, m: number) => h * 60 + m;
+  const slots = clusterDepartureMinutes([
+    [t(8, 46), t(10, 16)],
+    [t(8, 46), t(10, 11), t(10, 16)],
+    [t(8, 46), t(10, 16), t(10, 48)],
+    [t(8, 47), t(10, 16), t(10, 48)],
+  ]);
+  expect(slots).toEqual([t(8, 46), t(10, 16), t(10, 48)]);
+});

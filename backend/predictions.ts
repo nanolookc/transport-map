@@ -157,3 +157,43 @@ export const looksScheduled = (
   if (headway <= 0) return false;
   return spread <= maxSpreadMinutes && spread / headway <= maxSpreadOfHeadway;
 };
+
+/**
+ * Usual departure minutes of a timetabled route: group departures from
+ * several days that fall within `toleranceMinutes` of each other (at most one
+ * per day) and keep the groups seen on at least half of the days.
+ *
+ * Template alignment (above) cannot add a run missing from its template day,
+ * and then glues runs from other days onto a neighbouring slot (10:11 and
+ * 10:48 became "10:32"). Timetabled runs repeat within a minute, so plain
+ * clustering is exact for them.
+ */
+export const clusterDepartureMinutes = (
+  dayValues: number[][],
+  { toleranceMinutes = 3, minShareOfDays = 0.5 } = {},
+): number[] => {
+  const days = dayValues.filter((values) => values.length > 0);
+  if (days.length === 0) return [];
+  const points = days
+    .flatMap((values, day) => values.filter(Number.isFinite).map((minute) => ({ minute, day })))
+    .sort((a, b) => a.minute - b.minute);
+  const minDays = Math.max(2, Math.ceil(days.length * minShareOfDays));
+  const slots: number[] = [];
+  let cluster: typeof points = [];
+  const flush = () => {
+    if (cluster.length >= minDays) slots.push(median(cluster.map((point) => point.minute))!);
+    cluster = [];
+  };
+  points.forEach((point) => {
+    if (
+      cluster.length > 0 &&
+      (point.minute - cluster[0]!.minute > toleranceMinutes ||
+        cluster.some((other) => other.day === point.day))
+    ) {
+      flush();
+    }
+    cluster.push(point);
+  });
+  flush();
+  return slots;
+};
