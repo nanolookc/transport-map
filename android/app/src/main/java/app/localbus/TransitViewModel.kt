@@ -31,8 +31,10 @@ class TransitViewModel(application: Application) : AndroidViewModel(application)
     private val preferences = application.getSharedPreferences("transport_map", Context.MODE_PRIVATE)
     private val repository = TransitRepository(application.cacheDir)
     private var refreshJob: Job? = null
+    private var backgroundGraceJob: Job? = null
     private var stopJob: Job? = null
     private var staticJob: Job? = null
+    private var inForeground = true
     private val _state = MutableStateFlow(
         TransitUiState(
             apiBaseUrl = BuildConfig.DEFAULT_API_BASE_URL,
@@ -108,7 +110,7 @@ class TransitViewModel(application: Application) : AndroidViewModel(application)
         refreshJob?.cancel()
         refreshJob = viewModelScope.launch {
             while (isActive) {
-                delay(15_000)
+                delay(VEHICLE_REFRESH_INTERVAL_MS)
                 runCatching { repository.loadVehicles(_state.value.apiBaseUrl) }.onSuccess { (vehicles, fetchedAt) ->
                     _state.update { old -> old.copy(snapshot = old.snapshot.copy(vehicles = vehicles, fetchedAt = fetchedAt), selectedVehicle = old.selectedVehicle?.let { selected -> vehicles.firstOrNull { it.id == selected.id } }) }
                 }
@@ -118,6 +120,27 @@ class TransitViewModel(application: Application) : AndroidViewModel(application)
                 }
             }
         }
+    }
+
+    /** Keep live transport briefly after backgrounding, then stop network polling. */
+    fun onAppBackground() {
+        if (!inForeground) return
+        inForeground = false
+        backgroundGraceJob?.cancel()
+        backgroundGraceJob = viewModelScope.launch {
+            delay(BACKGROUND_REFRESH_GRACE_MS)
+            if (!inForeground) refreshJob?.cancel()
+        }
+    }
+
+    /** Resume with current data immediately instead of waiting for the next poll. */
+    fun onAppForeground() {
+        if (inForeground) return
+        inForeground = true
+        backgroundGraceJob?.cancel()
+        backgroundGraceJob = null
+        refreshVehicles()
+        startVehicleRefresh()
     }
 
     fun refreshVehicles() = viewModelScope.launch {
@@ -181,7 +204,11 @@ class TransitViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         refreshJob?.cancel()
+        backgroundGraceJob?.cancel()
         stopJob?.cancel()
         staticJob?.cancel()
     }
 }
+
+private const val VEHICLE_REFRESH_INTERVAL_MS = 15_000L
+private const val BACKGROUND_REFRESH_GRACE_MS = 60_000L

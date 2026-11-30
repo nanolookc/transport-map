@@ -6,12 +6,16 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.PointF
+import android.location.Location
+import android.view.Gravity
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +31,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import org.maplibre.android.camera.CameraPosition
+import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.maps.MapLibreMapOptions
@@ -40,7 +45,21 @@ import org.maplibre.android.style.layers.PropertyFactory.circleColor
 import org.maplibre.android.style.layers.PropertyFactory.circleOpacity
 import org.maplibre.android.style.layers.PropertyFactory.circleRadius
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeOpacity
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.layers.PropertyFactory.circleTranslate
+import org.maplibre.android.style.layers.PropertyFactory.iconColor
+import org.maplibre.android.style.layers.PropertyFactory.iconOpacity
+import org.maplibre.android.style.layers.PropertyFactory.iconRotationAlignment
+import org.maplibre.android.style.layers.PropertyFactory.textAllowOverlap
+import org.maplibre.android.style.layers.PropertyFactory.textColor
+import org.maplibre.android.style.layers.PropertyFactory.textField
+import org.maplibre.android.style.layers.PropertyFactory.textFont
+import org.maplibre.android.style.layers.PropertyFactory.textIgnorePlacement
+import org.maplibre.android.style.layers.PropertyFactory.symbolSortKey
+import org.maplibre.android.style.layers.PropertyFactory.textOpacity
+import org.maplibre.android.style.layers.PropertyFactory.textSize
+import org.maplibre.android.style.layers.Property.ICON_ROTATION_ALIGNMENT_MAP
 import org.maplibre.android.style.layers.PropertyFactory.fillColor
 import org.maplibre.android.style.layers.PropertyFactory.fillOutlineColor
 import org.maplibre.android.style.layers.PropertyFactory.lineCap
@@ -68,6 +87,7 @@ fun TransitMap(
     state: TransitUiState,
     onStopClick: (Stop) -> Unit,
     onVehicleClick: (Vehicle) -> Unit,
+    userLocation: Location? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -77,6 +97,7 @@ fun TransitMap(
     val newestState by rememberUpdatedState(state)
     val newestStopClick by rememberUpdatedState(onStopClick)
     val newestVehicleClick by rememberUpdatedState(onVehicleClick)
+    val newestUserLocation by rememberUpdatedState(userLocation)
     val bearingTracker = remember { VehicleBearingTracker() }
     val renderState = remember { MapRenderState() }
     var map by remember { mutableStateOf<MapLibreMap?>(null) }
@@ -84,7 +105,12 @@ fun TransitMap(
     val mapView = remember(dark) {
         MapView(context, MapLibreMapOptions.createFromAttributes(context).camera(
             CameraPosition.Builder().target(LatLng(47.16, 27.58)).zoom(12.0).build(),
-        ).compassEnabled(false).logoEnabled(false)).apply { onCreate(null) }
+        ).compassEnabled(false).logoEnabled(false).attributionGravity(Gravity.BOTTOM or Gravity.LEFT)).apply { onCreate(null) }
+    }
+
+    LaunchedEffect(map, userLocation) {
+        val location = userLocation ?: return@LaunchedEffect
+        map?.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(location.latitude, location.longitude), 15.0), 450)
     }
 
     DisposableEffect(owner, mapView) {
@@ -119,13 +145,19 @@ fun TransitMap(
                     readyMap.setStyle(if (dark) MAP_DARK else MAP_LIGHT) { readyStyle ->
                         style = readyStyle
                         tuneBaseMapContrast(readyStyle, dark, colors)
-                        addLayers(readyStyle, colors.secondary.toArgb())
-                        render(readyStyle, newestState, dark, bearingTracker, renderState)
+                        addLayers(readyStyle, colors.primary.toArgb(), dark, context.resources.displayMetrics.density)
+                        render(readyStyle, newestState, dark, bearingTracker, renderState, readyMap, newestUserLocation)
+                    }
+                    readyMap.addOnCameraIdleListener {
+                        style?.let { activeStyle -> updateStopFeatures(activeStyle, readyMap, newestState) }
                     }
                     readyMap.addOnMapClickListener { point ->
                         val activeStyle = style ?: return@addOnMapClickListener false
-                        val features = readyMap.queryRenderedFeatures(readyMap.projection.toScreenLocation(point), STOPS_LAYER, STOPS_HIT_LAYER, *VEHICLE_ARROW_LAYERS.toTypedArray())
-                        val feature = features.firstOrNull() ?: return@addOnMapClickListener false
+                        val screenPoint = readyMap.projection.toScreenLocation(point)
+                        // Vehicles sit above stops, so prefer them when both are under the finger.
+                        val feature = readyMap.queryRenderedFeatures(screenPoint, *VEHICLE_HIT_LAYERS).firstOrNull()
+                            ?: readyMap.queryRenderedFeatures(screenPoint, STOPS_LAYER, STOPS_HIT_LAYER).firstOrNull()
+                            ?: return@addOnMapClickListener false
                         feature.properties()?.get("kind")?.asString?.let { kind ->
                             val id = feature.properties()?.get("id")?.asString?.toLongOrNull()
                             when (kind) {
@@ -138,7 +170,7 @@ fun TransitMap(
                 }
             }
         },
-        update = { if (style != null) render(style!!, state, dark, bearingTracker, renderState) },
+        update = { if (style != null) render(style!!, state, dark, bearingTracker, renderState, map, userLocation) },
         modifier = modifier.fillMaxSize(),
     )
 }
@@ -146,8 +178,11 @@ fun TransitMap(
 private fun tuneBaseMapContrast(style: Style, dark: Boolean, colors: ColorScheme) {
     val background = colors.surface
     fun tone(color: Color, alpha: Float) = color.copy(alpha = alpha).compositeOver(background)
-    val building = tone(colors.surfaceContainerHigh, if (dark) 0.96f else 0.96f)
-    val outline = tone(colors.outlineVariant, if (dark) 0.68f else 0.82f)
+    // OpenFreeMap's dark style uses rgb(10,10,10) buildings on an rgb(12,12,12)
+    // background. Keep this independent of dynamic system colours so buildings stay
+    // legible on every device, including a very dark wallpaper-derived palette.
+    val building = if (dark) Color(0xFF2B2D32) else tone(colors.surfaceContainerHigh, 0.96f)
+    val outline = if (dark) Color(0xFF565962) else tone(colors.outlineVariant, 0.82f)
     // Keep the base map quieter than route lines. Dynamic phone colors only lightly tint roads
     // in dark mode, where a saturated primary otherwise competes with dark route colors.
     val minorRoad = tone(colors.onSurfaceVariant, if (dark) 0.16f else 0.24f)
@@ -175,20 +210,88 @@ private fun tuneBaseMapContrast(style: Style, dark: Boolean, colors: ColorScheme
 
 private fun mapColor(color: Color): String = "#${(color.toArgb() and 0x00FFFFFF).toString(16).padStart(6, '0')}"
 
-private fun addLayers(style: Style, secondary: Int) {
+private fun addLayers(style: Style, primary: Int, dark: Boolean, density: Float) {
+    val ink = if (dark) "#e5e7eb" else "#1f2430"
+    val paper = if (dark) "#26282e" else "#ffffff"
     style.addSource(GeoJsonSource(STOPS_SOURCE, FeatureCollection.fromFeatures(emptyList())))
-    style.addLayer(CircleLayer(STOPS_LAYER, STOPS_SOURCE).withProperties(circleRadius(5f), circleColor("#${Integer.toHexString(secondary).takeLast(6)}"), circleStrokeColor("#FFFFFF"), circleStrokeWidth(1.5f), circleOpacity(0.92f)))
+    // Stops shrink at city scale so the network stays readable, and grow when zoomed in.
+    style.addLayer(CircleLayer(STOPS_LAYER, STOPS_SOURCE).withProperties(
+        circleRadius(Expression.interpolate(Expression.linear(), Expression.zoom(),
+            Expression.stop(11, 1.5f), Expression.stop(13, 2.5f), Expression.stop(14, 3.5f),
+            Expression.stop(15, 4.5f), Expression.stop(16, 5.5f), Expression.stop(17, 7f))),
+        circleColor(paper),
+        circleStrokeColor(ink),
+        circleStrokeWidth(Expression.interpolate(Expression.linear(), Expression.zoom(),
+            Expression.stop(11, 0.8f), Expression.stop(14, 1.5f), Expression.stop(16, 2f))),
+        circleOpacity(1f),
+        circleStrokeOpacity(Expression.interpolate(Expression.linear(), Expression.zoom(),
+            Expression.stop(11, 0.55f), Expression.stop(14, 0.9f))),
+    ))
+    style.addLayer(CircleLayer(STOPS_SELECTED_LAYER, STOPS_SOURCE).withProperties(
+        circleRadius(9f), circleColor(ink), circleStrokeColor(paper), circleStrokeWidth(3f),
+    ).withFilter(Expression.eq(Expression.get("id"), Expression.literal(""))))
     // A generous but visually imperceptible layer makes small stop markers comfortable to tap.
     style.addLayer(CircleLayer(STOPS_HIT_LAYER, STOPS_SOURCE).withProperties(circleRadius(18f), circleColor("#FFFFFF"), circleOpacity(0.01f)))
-    VEHICLE_BUCKETS.forEach { bucket ->
-        style.addSource(GeoJsonSource(bucket.sourceId, FeatureCollection.fromFeatures(emptyList())))
-        style.addImage(bucket.imageId, busArrowBitmap(bucket.color))
-        style.addLayer(CircleLayer(bucket.circleLayerId, bucket.sourceId).withProperties(circleRadius(11f), circleColor(bucket.color), circleStrokeColor("#FFFFFF"), circleStrokeWidth(2.5f)))
-        style.addLayer(SymbolLayer(bucket.arrowLayerId, bucket.sourceId).withProperties(iconImage(bucket.imageId), iconRotate(Expression.get("bearing")), iconAllowOverlap(true), iconIgnorePlacement(true)))
-    }
+    style.addSource(GeoJsonSource(USER_LOCATION_SOURCE, FeatureCollection.fromFeatures(emptyList())))
+    style.addLayer(CircleLayer(USER_LOCATION_LAYER, USER_LOCATION_SOURCE).withProperties(circleRadius(8f), circleColor("#${Integer.toHexString(primary).takeLast(6)}"), circleStrokeColor("#FFFFFF"), circleStrokeWidth(2.5f)))
+
+    // Vehicles: a route-coloured disc with the route number, plus a heading arrow.
+    style.addSource(GeoJsonSource(VEHICLES_SOURCE, FeatureCollection.fromFeatures(emptyList())))
+    style.addImage(VEHICLE_ARROW_IMAGE, headingArrowBitmap(density), true)
+    style.addLayer(SymbolLayer(VEHICLE_ARROW_LAYER, VEHICLES_SOURCE).withProperties(
+        iconImage(VEHICLE_ARROW_IMAGE),
+        iconColor(Expression.get("color")),
+        iconRotate(Expression.get("bearing")),
+        iconRotationAlignment(ICON_ROTATION_ALIGNMENT_MAP),
+        iconOpacity(Expression.get("opacity")),
+        iconAllowOverlap(true), iconIgnorePlacement(true),
+    ).withFilter(Expression.eq(Expression.get("hasBearing"), Expression.literal(true))))
+    style.addLayer(CircleLayer(VEHICLE_HALO_LAYER, VEHICLES_SOURCE).withProperties(
+        circleRadius(Expression.sum(Expression.get("radius"), Expression.literal(6f))),
+        circleColor(Expression.get("color")),
+        circleOpacity(0.3f),
+    ).withFilter(Expression.eq(Expression.get("selected"), Expression.literal(true))))
+    style.addLayer(CircleLayer(VEHICLE_BODY_LAYER, VEHICLES_SOURCE).withProperties(
+        circleRadius(Expression.get("radius")),
+        circleColor(Expression.get("color")),
+        circleStrokeColor(paper),
+        circleStrokeWidth(2f),
+        circleOpacity(Expression.get("opacity")),
+        circleStrokeOpacity(Expression.get("opacity")),
+    ))
+    style.addLayer(CircleLayer(VEHICLE_AGING_LAYER, VEHICLES_SOURCE).withProperties(
+        circleRadius(3.5f),
+        circleColor("#f5b52e"),
+        circleStrokeColor(paper),
+        circleStrokeWidth(1.5f),
+        circleTranslate(arrayOf(9f, -9f)),
+    ).withFilter(Expression.eq(Expression.get("freshness"), Expression.literal("aging"))))
+    style.addLayer(SymbolLayer(VEHICLE_LABEL_LAYER, VEHICLES_SOURCE).withProperties(
+        textField(Expression.get("label")),
+        textFont(arrayOf("Noto Sans Bold")),
+        textSize(Expression.get("textSize")),
+        textColor(Expression.get("textColor")),
+        textOpacity(Expression.get("opacity")),
+        // Stale buses parked at a depot pile up; let labels collide so only the most relevant one shows.
+        symbolSortKey(Expression.get("sortKey")),
+        textAllowOverlap(false), textIgnorePlacement(false),
+    ))
 }
 
-private fun render(style: Style, state: TransitUiState, dark: Boolean, bearingTracker: VehicleBearingTracker, renderState: MapRenderState) {
+private fun render(
+    style: Style,
+    state: TransitUiState,
+    dark: Boolean,
+    bearingTracker: VehicleBearingTracker,
+    renderState: MapRenderState,
+    map: MapLibreMap?,
+    userLocation: Location?,
+) {
+    updateUserLocation(style, userLocation)
+    (style.getLayer(STOPS_SELECTED_LAYER) as? CircleLayer)?.setFilter(
+        Expression.eq(Expression.get("id"), Expression.literal(state.selectedStop?.id?.toString() ?: "")),
+    )
+    renderState.setSelectedVehicle(style, state.selectedVehicle?.id)
     if (!renderState.shouldRender(style, state.snapshot, state.selectedRoutes, state.direction, dark)) return
     val selected = state.selectedRoutes
     val routeIds = if (selected.isEmpty()) state.snapshot.routes.map { it.id }.toSet() else selected
@@ -203,41 +306,129 @@ private fun render(style: Style, state: TransitUiState, dark: Boolean, bearingTr
         }
         routeId.takeIf { features.isNotEmpty() }?.let { it to features }
     }
-    renderState.replaceRouteLayers(style, routes, routeById, dark)
-    val tripRouteById = state.snapshot.trips.associate { it.id to it.routeId }
-    val stopRouteIds = state.snapshot.stopTimes.groupBy { it.stopId }.mapValues { (_, times) -> times.mapNotNull { tripRouteById[it.tripId] }.toSet() }
-    val stopFeatures = state.snapshot.stops.map { stop ->
-        Feature.fromGeometry(Point.fromLngLat(stop.longitude, stop.latitude)).also { feature -> feature.addStringProperty("kind", "stop"); feature.addStringProperty("id", stop.id.toString()) }
-    }
+    renderState.replaceRouteLayers(style, routes, routeById, dark, focused = selected.isNotEmpty())
+    map?.let { updateStopFeatures(style, it, state) }
     val tripById = state.snapshot.trips.associateBy { it.id }
     val vehicleTargets = state.snapshot.vehicles.filter { it.routeId in routeIds && it.latitude != null && it.longitude != null }.map { vehicle ->
         val routeBearing = vehicle.tripId?.let { tripById[it] }?.let { trip -> shapeById[trip.shapeId]?.let { shape -> bearingFromShape(vehicle.latitude!!, vehicle.longitude!!, shape) } }
-        val bearing = routeBearing ?: bearingTracker.bearing(vehicle) ?: 0.0
-        VehicleMarkerTarget(vehicle.id, vehicle.latitude!!, vehicle.longitude!!, bearing, vehicle.timestamp, vehicleAgeColor(vehicle.timestamp))
+        val trackedBearing = if (routeBearing == null) bearingTracker.bearing(vehicle) else null
+        val bearing = routeBearing ?: trackedBearing ?: 0.0
+        val routeBearingKnown = routeBearing != null || trackedBearing != null
+        val freshness = vehicleFreshness(vehicle.timestamp)
+        val route = routeById[vehicle.routeId]
+        val label = route?.shortName?.takeIf { it.isNotBlank() } ?: vehicle.routeId.toString()
+        val color = if (freshness == "stale") (if (dark) "#6b7280" else "#9ca3af") else visibleRouteColor(route?.color, dark)
+        VehicleMarkerTarget(
+            id = vehicle.id,
+            latitude = vehicle.latitude!!,
+            longitude = vehicle.longitude!!,
+            bearing = bearing,
+            hasBearing = routeBearingKnown,
+            label = label,
+            color = color,
+            textColor = readableTextOn(color),
+            freshness = freshness,
+        )
     }
-    (style.getSourceAs<GeoJsonSource>(STOPS_SOURCE))?.setGeoJson(FeatureCollection.fromFeatures(stopFeatures.filter { feature ->
-        val stopId = feature.properties()?.get("id")?.asString?.toLongOrNull()
-        selected.isEmpty() || (stopId != null && stopRouteIds[stopId]?.any(selected::contains) == true)
-    }))
     renderState.updateVehicleMotion(style, vehicleTargets)
 }
 
+private fun updateUserLocation(style: Style, location: Location?) {
+    val features = location?.let {
+        listOf(Feature.fromGeometry(Point.fromLngLat(it.longitude, it.latitude)))
+    }.orEmpty()
+    style.getSourceAs<GeoJsonSource>(USER_LOCATION_SOURCE)?.setGeoJson(FeatureCollection.fromFeatures(features))
+}
+
+private fun updateStopFeatures(style: Style, map: MapLibreMap, state: TransitUiState) {
+    val tripRouteById = state.snapshot.trips.associate { it.id to it.routeId }
+    val stopRouteIds = state.snapshot.stopTimes.groupBy { it.stopId }
+        .mapValues { (_, times) -> times.mapNotNull { tripRouteById[it.tripId] }.toSet() }
+    val selected = state.selectedRoutes
+    val visibleStops = state.snapshot.stops.filter { stop ->
+        selected.isEmpty() || stopRouteIds[stop.id]?.any(selected::contains) == true
+    }
+    val stopFeatures = spreadOverlappingStops(visibleStops, map).map { (stop, point) ->
+        Feature.fromGeometry(Point.fromLngLat(point.longitude, point.latitude)).also { feature ->
+            feature.addStringProperty("kind", "stop")
+            feature.addStringProperty("id", stop.id.toString())
+        }
+    }
+    style.getSourceAs<GeoJsonSource>(STOPS_SOURCE)?.setGeoJson(FeatureCollection.fromFeatures(stopFeatures))
+}
+
+private fun spreadOverlappingStops(stops: List<Stop>, map: MapLibreMap): List<Pair<Stop, LatLng>> {
+    if (stops.size < 2 || map.cameraPosition.zoom < STOP_SPREAD_MIN_ZOOM) {
+        return stops.map { it to LatLng(it.latitude, it.longitude) }
+    }
+    val screenPoints = stops.map { map.projection.toScreenLocation(LatLng(it.latitude, it.longitude)) }
+    val groups = IntArray(stops.size) { it }
+    fun root(index: Int): Int {
+        var current = index
+        while (groups[current] != current) {
+            groups[current] = groups[groups[current]]
+            current = groups[current]
+        }
+        return current
+    }
+    fun join(first: Int, second: Int) {
+        val firstRoot = root(first)
+        val secondRoot = root(second)
+        if (firstRoot != secondRoot) groups[secondRoot] = firstRoot
+    }
+    for (first in 0 until stops.lastIndex) {
+        for (second in first + 1 until stops.size) {
+            val dx = screenPoints[first].x - screenPoints[second].x
+            val dy = screenPoints[first].y - screenPoints[second].y
+            if (dx * dx + dy * dy < STOP_OVERLAP_DISTANCE_PX * STOP_OVERLAP_DISTANCE_PX) join(first, second)
+        }
+    }
+    val clusters = stops.indices.groupBy(::root)
+    return stops.indices.map { index ->
+        val cluster = clusters.getValue(root(index)).sortedBy { stops[it].id }
+        val rank = cluster.indexOf(index)
+        val point = screenPoints[index]
+        val adjusted = if (cluster.size == 1) point else {
+            val angle = (Math.PI * 2 * rank / cluster.size) - Math.PI / 2
+            PointF(
+                point.x + (kotlin.math.cos(angle) * STOP_SPREAD_RADIUS_PX).toFloat(),
+                point.y + (kotlin.math.sin(angle) * STOP_SPREAD_RADIUS_PX).toFloat(),
+            )
+        }
+        stops[index] to map.projection.fromScreenLocation(adjusted)
+    }
+}
+
 /** Exact counterpart of the web app's normalizeHexColor() and ensureVisibleColor(). */
-private fun visibleRouteColor(raw: String?, dark: Boolean): String {
+internal fun visibleRouteColor(raw: String?, dark: Boolean): String {
     val fallback = if (dark) "#a0a0b0" else "#0f172a"
     val normalized = normalizeRouteHex(raw?.takeIf { it.isNotBlank() } ?: fallback) ?: return fallback
     val parsed = AndroidColor.parseColor(normalized)
     val (hue, initialSaturation, initialLightness) = rgbToHsl(parsed)
     var saturation = initialSaturation
     var lightness = initialLightness
-    if (dark && lightness < 0.42f) {
+    if (dark && saturation < 0.15f && lightness < 0.42f) {
+        // Colourless (black/dark grey) routes: invert to near-white on the dark map
+        // instead of lifting them into a muddy grey.
+        return "#eceef2"
+    } else if (dark && lightness < 0.42f) {
         lightness = maxOf(lightness, 0.45f + lightness * 0.3f)
-        if (saturation < 0.08f) saturation = 0.08f
     } else if (!dark && lightness > 0.85f) {
         saturation = minOf(saturation * 1.2f, 1f)
         lightness = minOf(lightness, 0.7f)
     } else return normalized
     return hslToHex(hue, saturation, lightness)
+}
+
+/** Black or white text for a background colour (WCAG relative luminance), as on the web. */
+internal fun readableTextOn(hex: String): String {
+    val color = runCatching { AndroidColor.parseColor(hex) }.getOrNull() ?: return "#ffffff"
+    fun channel(value: Int): Double {
+        val v = value / 255.0
+        return if (v <= 0.03928) v / 12.92 else Math.pow((v + 0.055) / 1.055, 2.4)
+    }
+    val luminance = 0.2126 * channel(AndroidColor.red(color)) + 0.7152 * channel(AndroidColor.green(color)) + 0.0722 * channel(AndroidColor.blue(color))
+    return if (luminance > 0.45) "#0b0d12" else "#ffffff"
 }
 
 private fun normalizeRouteHex(value: String): String? {
@@ -291,7 +482,17 @@ private fun hslToHex(hue: Float, saturation: Float, lightness: Float): String {
 }
 
 private data class VehiclePosition(val latitude: Double, val longitude: Double, val bearing: Double?)
-private data class VehicleMarkerTarget(val id: Long, val latitude: Double, val longitude: Double, val bearing: Double, val timestamp: String, val bucket: String)
+private data class VehicleMarkerTarget(
+    val id: Long,
+    val latitude: Double,
+    val longitude: Double,
+    val bearing: Double,
+    val hasBearing: Boolean,
+    val label: String,
+    val color: String,
+    val textColor: String,
+    val freshness: String,
+)
 private data class MovingVehicle(val target: VehicleMarkerTarget, val startLatitude: Double, val startLongitude: Double)
 
 private class VehicleBearingTracker {
@@ -316,6 +517,7 @@ private class MapRenderState {
     private var lastSelectedRoutes: Set<Long>? = null
     private var lastDirection: Int? = null
     private var lastDark: Boolean? = null
+    private var selectedVehicleId: Long? = null
     private var vehicleAnimator: ValueAnimator? = null
     private var vehicleProgress = 1f
     private var movingVehicles = emptyList<MovingVehicle>()
@@ -331,21 +533,41 @@ private class MapRenderState {
         return true
     }
 
-    fun replaceRouteLayers(style: Style, routes: List<Pair<Long, List<Feature>>>, routeById: Map<Long, Route>, dark: Boolean) {
+    fun setSelectedVehicle(style: Style, id: Long?) {
+        if (id == selectedVehicleId) return
+        selectedVehicleId = id
+        if (movingVehicles.isNotEmpty()) applyVehiclePositions(style)
+    }
+
+    fun replaceRouteLayers(style: Style, routes: List<Pair<Long, List<Feature>>>, routeById: Map<Long, Route>, dark: Boolean, focused: Boolean) {
         routeLayerIds.forEach { layerId -> style.getLayer(layerId)?.let { style.removeLayer(layerId) } }
         routeSourceIds.forEach { sourceId -> style.getSourceAs<GeoJsonSource>(sourceId)?.let { style.removeSource(sourceId) } }
         routeLayerIds.clear()
         routeSourceIds.clear()
+        // Selected routes are drawn bold; the all-routes overview stays light.
+        val lineBase = if (focused) 5f else 2.75f
+        val casingBase = if (focused) 8.5f else 5f
+        fun widthByZoom(base: Float) = Expression.interpolate(Expression.linear(), Expression.zoom(),
+            Expression.stop(11, base * 0.75f), Expression.stop(16, base * 1.4f))
+        val casingColor = if (dark) "#111215" else "#ffffff"
         routes.forEach { (routeId, features) ->
             val sourceId = "transit-route-source-$routeId"
+            val casingId = "transit-route-casing-$routeId"
             val layerId = "transit-route-layer-$routeId"
             val color = visibleRouteColor(routeById[routeId]?.color, dark)
             style.addSource(GeoJsonSource(sourceId, FeatureCollection.fromFeatures(features)))
+            style.addLayerBelow(LineLayer(casingId, sourceId).withProperties(
+                lineColor(casingColor),
+                lineWidth(widthByZoom(casingBase)), lineOpacity(if (focused) 0.95f else 0.75f),
+                lineCap(LINE_CAP_ROUND), lineJoin(LINE_JOIN_ROUND),
+            ), STOPS_LAYER)
             style.addLayerBelow(LineLayer(layerId, sourceId).withProperties(
                 lineColor(color),
-                lineWidth(4f), lineOpacity(0.9f), lineCap(LINE_CAP_ROUND), lineJoin(LINE_JOIN_ROUND),
+                lineWidth(widthByZoom(lineBase)), lineOpacity(if (focused) 1f else 0.8f),
+                lineCap(LINE_CAP_ROUND), lineJoin(LINE_JOIN_ROUND),
             ), STOPS_LAYER)
             routeSourceIds += sourceId
+            routeLayerIds += casingId
             routeLayerIds += layerId
         }
     }
@@ -383,24 +605,31 @@ private class MapRenderState {
     }
 
     private fun applyVehiclePositions(style: Style) {
-        val byBucket = VEHICLE_BUCKETS.associate { it.color to mutableListOf<Feature>() }
-        movingVehicles.forEach { moving ->
+        val features = movingVehicles.map { moving ->
             val target = moving.target
             val latitude = moving.startLatitude + (target.latitude - moving.startLatitude) * vehicleProgress
             val longitude = moving.startLongitude + (target.longitude - moving.startLongitude) * vehicleProgress
-            byBucket[target.bucket]?.add(
-                Feature.fromGeometry(Point.fromLngLat(longitude, latitude)).also { feature ->
-                    feature.addStringProperty("kind", "vehicle")
-                    feature.addStringProperty("id", target.id.toString())
-                    feature.addNumberProperty("bearing", target.bearing)
-                    feature.addStringProperty("timestamp", target.timestamp)
-                },
-            )
+            val selected = target.id == selectedVehicleId
+            val baseRadius = when { target.label.length <= 2 -> 12f; target.label.length == 3 -> 14f; else -> 16f }
+            Feature.fromGeometry(Point.fromLngLat(longitude, latitude)).also { feature ->
+                feature.addStringProperty("kind", "vehicle")
+                feature.addStringProperty("id", target.id.toString())
+                feature.addNumberProperty("bearing", target.bearing)
+                feature.addBooleanProperty("hasBearing", target.hasBearing)
+                feature.addStringProperty("label", target.label)
+                feature.addStringProperty("color", target.color)
+                feature.addStringProperty("textColor", target.textColor)
+                feature.addStringProperty("freshness", target.freshness)
+                feature.addBooleanProperty("selected", selected)
+                feature.addNumberProperty("sortKey", if (selected) 0 else when (target.freshness) { "live" -> 1; "aging" -> 2; else -> 3 })
+                feature.addNumberProperty("radius", if (selected) baseRadius * 1.2f else baseRadius)
+                feature.addNumberProperty("textSize", (if (target.label.length >= 4) 10f else 11f) + if (selected) 1f else 0f)
+                feature.addNumberProperty("opacity", when (target.freshness) { "aging" -> 0.78f; "stale" -> 0.55f; else -> 1f })
+            }
         }
-        VEHICLE_BUCKETS.forEach { bucket ->
-            style.getSourceAs<GeoJsonSource>(bucket.sourceId)
-                ?.setGeoJson(FeatureCollection.fromFeatures(byBucket[bucket.color].orEmpty()))
-        }
+        // Draw the selected vehicle last so it sits on top of its neighbours.
+        val ordered = features.sortedBy { it.getBooleanProperty("selected") == true }
+        style.getSourceAs<GeoJsonSource>(VEHICLES_SOURCE)?.setGeoJson(FeatureCollection.fromFeatures(ordered))
     }
 }
 
@@ -436,21 +665,30 @@ private fun bearing(fromLatitude: Double, fromLongitude: Double, toLatitude: Dou
     return (Math.toDegrees(kotlin.math.atan2(y, x)) + 360.0) % 360.0
 }
 
-private fun vehicleAgeColor(timestamp: String): String {
+private fun vehicleFreshness(timestamp: String): String {
     val minutes = runCatching { java.time.Duration.between(java.time.Instant.parse(timestamp), java.time.Instant.now()).toMinutes() }.getOrDefault(Long.MAX_VALUE)
-    return when { minutes <= 2 -> "#16a34a"; minutes <= 15 -> "#facc15"; else -> "#dc2626" }
+    return when { minutes <= 2 -> "live"; minutes <= 15 -> "aging"; else -> "stale" }
 }
 
-/** Inner directional mark; the round vehicle body is rendered by the CircleLayer. */
-private fun busArrowBitmap(color: String): Bitmap {
-    val bitmap = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+/**
+ * Heading arrow for an SDF icon (tinted per vehicle). The arrow sits above the centre so,
+ * once rotated by the bearing, it peeks out from behind the route disc.
+ */
+private fun headingArrowBitmap(density: Float): Bitmap {
+    val size = (48 * density).toInt()
+    val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+    bitmap.density = (density * 160).toInt()
     val canvas = Canvas(bitmap)
-    val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = AndroidColor.parseColor(color); style = Paint.Style.FILL }
-    val stroke = Paint(Paint.ANTI_ALIAS_FLAG).apply { this.color = AndroidColor.WHITE; style = Paint.Style.STROKE; strokeWidth = 3f; strokeJoin = Paint.Join.ROUND }
-    // Keep one outer marker circle, but make its directional mark immediately legible.
-    val arrow = Path().apply { moveTo(16f, 2f); lineTo(26f, 25f); lineTo(16f, 21f); lineTo(6f, 25f); close() }
-    canvas.drawPath(arrow, fill)
-    canvas.drawPath(arrow, stroke)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = AndroidColor.BLACK; style = Paint.Style.FILL }
+    val c = size / 2f
+    val d = density
+    val arrow = Path().apply {
+        moveTo(c, c - 21f * d)
+        lineTo(c + 7f * d, c - 10f * d)
+        lineTo(c - 7f * d, c - 10f * d)
+        close()
+    }
+    canvas.drawPath(arrow, paint)
     return bitmap
 }
 
@@ -459,11 +697,18 @@ private const val MAP_DARK = "https://tiles.openfreemap.org/styles/dark"
 private const val STOPS_SOURCE = "transit-stops-source"
 private const val STOPS_LAYER = "transit-stops-layer"
 private const val STOPS_HIT_LAYER = "transit-stops-hit-layer"
+private const val STOPS_SELECTED_LAYER = "transit-stops-selected-layer"
+private const val USER_LOCATION_SOURCE = "transit-user-location-source"
+private const val USER_LOCATION_LAYER = "transit-user-location-layer"
+private const val STOP_OVERLAP_DISTANCE_PX = 14f
+private const val STOP_SPREAD_RADIUS_PX = 9f
+private const val STOP_SPREAD_MIN_ZOOM = 14.0
 
-private data class VehicleBucket(val sourceId: String, val circleLayerId: String, val arrowLayerId: String, val imageId: String, val color: String)
-private val VEHICLE_BUCKETS = listOf(
-    VehicleBucket("transit-vehicles-fresh-source", "transit-vehicles-fresh-layer", "transit-vehicles-fresh-arrows", "transit-vehicle-fresh", "#16a34a"),
-    VehicleBucket("transit-vehicles-recent-source", "transit-vehicles-recent-layer", "transit-vehicles-recent-arrows", "transit-vehicle-recent", "#facc15"),
-    VehicleBucket("transit-vehicles-stale-source", "transit-vehicles-stale-layer", "transit-vehicles-stale-arrows", "transit-vehicle-stale", "#dc2626"),
-)
-private val VEHICLE_ARROW_LAYERS = VEHICLE_BUCKETS.flatMap { listOf(it.circleLayerId, it.arrowLayerId) }
+private const val VEHICLES_SOURCE = "transit-vehicles-source"
+private const val VEHICLE_ARROW_IMAGE = "transit-vehicle-arrow"
+private const val VEHICLE_ARROW_LAYER = "transit-vehicles-arrows"
+private const val VEHICLE_HALO_LAYER = "transit-vehicles-halo"
+private const val VEHICLE_BODY_LAYER = "transit-vehicles-body"
+private const val VEHICLE_AGING_LAYER = "transit-vehicles-aging"
+private const val VEHICLE_LABEL_LAYER = "transit-vehicles-label"
+private val VEHICLE_HIT_LAYERS = arrayOf(VEHICLE_BODY_LAYER, VEHICLE_ARROW_LAYER)

@@ -11,6 +11,8 @@ data class Vehicle(
     val tripId: String?,
     val bikeAccessible: String,
     val wheelchairAccessible: String,
+    /** GTFS route_type of the vehicle: 0 = tram, 3 = bus. */
+    val vehicleType: Int = 3,
 )
 
 data class Route(
@@ -26,6 +28,7 @@ data class Trip(
     val id: String,
     val direction: Int,
     val shapeId: String,
+    val headsign: String = "",
 )
 
 data class ShapePoint(val shapeId: String, val latitude: Double, val longitude: Double, val sequence: Int)

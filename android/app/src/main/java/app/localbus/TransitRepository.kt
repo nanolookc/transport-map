@@ -19,7 +19,8 @@ data class TransitStaticData(
 )
 
 class TransitRepository(cacheDir: File) {
-    private val staticCacheFile = File(cacheDir, "transit-static-v1.json")
+    // v2: trips now carry trip_headsign.
+    private val staticCacheFile = File(cacheDir, "transit-static-v2.json")
     private var inMemoryStatic: TransitStaticData? = null
 
     suspend fun loadCachedStatic(): TransitStaticData? = withContext(Dispatchers.IO) {
@@ -123,11 +124,11 @@ class TransitRepository(cacheDir: File) {
     private fun array(values: JSONArray?): List<JSONObject> = (0 until (values?.length() ?: 0)).mapNotNull { values?.optJSONObject(it) }
     private fun strings(values: JSONArray?): List<String> = (0 until (values?.length() ?: 0)).mapNotNull { index -> values?.optString(index)?.takeIf { it.isNotBlank() } }
     private fun route(j: JSONObject) = Route(j.optLong("route_id"), j.optString("route_short_name"), j.optString("route_long_name"), j.optString("route_color"), j.optString("route_desc"))
-    private fun trip(j: JSONObject) = Trip(j.optLong("route_id"), j.optString("trip_id"), j.optInt("direction_id"), j.optString("shape_id"))
+    private fun trip(j: JSONObject) = Trip(j.optLong("route_id"), j.optString("trip_id"), j.optInt("direction_id"), j.optString("shape_id"), j.optString("trip_headsign"))
     private fun shapePoint(j: JSONObject) = ShapePoint(j.optString("shape_id"), j.optDouble("shape_pt_lat"), j.optDouble("shape_pt_lon"), j.optInt("shape_pt_sequence"))
     private fun stop(j: JSONObject) = Stop(j.optLong("stop_id"), j.optString("stop_name"), j.optDouble("stop_lat"), j.optDouble("stop_lon"), j.optInt("location_type"), j.optString("stop_code"))
     private fun stopTime(j: JSONObject) = StopTime(j.optString("trip_id"), j.optLong("stop_id"))
-    private fun vehicle(j: JSONObject) = Vehicle(j.optLong("id"), j.optString("label"), j.optNullableDouble("latitude"), j.optNullableDouble("longitude"), j.optString("timestamp"), j.optDouble("speed"), j.optLong("route_id"), j.optString("trip_id").ifBlank { null }, j.optString("bike_accessible"), j.optString("wheelchair_accessible"))
+    private fun vehicle(j: JSONObject) = Vehicle(j.optLong("id"), j.optString("label"), j.optNullableDouble("latitude"), j.optNullableDouble("longitude"), j.optString("timestamp"), j.optDouble("speed"), j.optLong("route_id"), j.optString("trip_id").ifBlank { null }, j.optString("bike_accessible"), j.optString("wheelchair_accessible"), j.optInt("vehicle_type", 3))
 }
 
 private fun JSONObject.optNullableDouble(name: String): Double? = if (isNull(name)) null else optDouble(name)
