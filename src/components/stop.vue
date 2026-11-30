@@ -55,6 +55,9 @@ type LiveStopArrivals = {
         directionId: number;
         etaSeconds: number | null;
         arrivalAt: string | null;
+        etaKind?: "live" | "usual_departure" | null;
+        departureAt?: string | null;
+        waitingSince?: string | null;
         distanceMeters: number | null;
         status:
             | "arriving"
@@ -487,6 +490,27 @@ const formatEta = (
     return { value: String(minutes), unit: "min" };
 };
 
+type ArrivalLike = {
+    status: string;
+    departureAt?: string | null;
+    waitingSince?: string | null;
+};
+
+const clockTime = (iso: string) =>
+    new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+const formatArrivalStatus = (arrival: ArrivalLike) => {
+    if (arrival.status === "waiting_at_terminal") {
+        // Fixed-schedule routes: when it usually leaves. Others: how long it has waited.
+        if (arrival.departureAt) return `At terminal · usually leaves ${clockTime(arrival.departureAt)}`;
+        if (arrival.waitingSince) {
+            const minutes = Math.max(0, Math.round((Date.now() - Date.parse(arrival.waitingSince)) / 60_000));
+            return `At terminal · waiting ${minutes} min`;
+        }
+    }
+    return formatLiveStatus(arrival.status);
+};
+
 const formatLiveStatus = (status: string) => {
     if (status === "waiting_at_terminal") return "Waiting at terminal";
     if (status === "arrived_terminal") return "At terminal";
@@ -633,7 +657,7 @@ const formatFetchedAt = (value: string | null) => {
                         </div>
                         <div class="min-w-0 flex-1">
                             <div class="truncate text-[13px] font-medium text-foreground">
-                                {{ formatLiveStatus(arrival.status) }}
+                                {{ formatArrivalStatus(arrival) }}
                             </div>
                             <div class="tabular truncate text-[11px] text-muted-foreground">
                                 <span v-if="formatDistance(arrival.distanceMeters)">

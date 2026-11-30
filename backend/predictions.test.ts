@@ -20,3 +20,26 @@ test("does not shift frequent arrivals after one missing point", () => {
 
   expect(prediction).toEqual([540, 549.5, 560, 570]);
 });
+
+import { buildAlignedPredictionSlots, looksScheduled } from "./predictions";
+
+test("a timetabled route repeats its minutes and looks scheduled", () => {
+  // Hourly departures at :32, within half a minute every day; one day misses a run.
+  const day = (jitter: number[]) => [392, 452, 512, 572, 632].map((m, i) => m + (jitter[i] ?? 0));
+  const slots = buildAlignedPredictionSlots([
+    day([0, 0.5, 0, -0.5, 0]),
+    day([0.3, 0, 0.2, 0, -0.2]),
+    day([0, -0.4, 0, 0.3, 0]).filter((_, i) => i !== 2),
+    day([-0.2, 0, 0.4, 0, 0.1]),
+  ]);
+  expect(slots.map((s) => Math.round(s.minute))).toEqual([392, 452, 512, 572, 632]);
+  expect(looksScheduled(slots)).toBe(true);
+});
+
+test("a frequent service whose minutes drift does not look scheduled", () => {
+  // Every ~6 min with the minutes wandering by a couple of minutes each day.
+  const days = [0, 1, 2, 3].map((d) =>
+    Array.from({ length: 40 }, (_, i) => 360 + i * 6 + ((i * 7 + d * 3) % 5) - 2),
+  );
+  expect(looksScheduled(buildAlignedPredictionSlots(days))).toBe(false);
+});

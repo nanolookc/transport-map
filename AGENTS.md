@@ -20,9 +20,9 @@
 - Caches rebuilt for trip->stop mapping and stop lookup.
 
 ### Analytics logic (stop schedule)
-- We record a stop visit when a vehicle **exits** the stop zone:
-  - Entry radius: 50m
-  - Exit radius: 60m (hysteresis)
+- We record a stop visit when the vehicle's progress along its trip shape
+  passes the stop + 60m (`backend/stop-passes.ts`, time interpolated between
+  fixes). Old rows (`method = 'zone'`) are exits from a 50m/60m circle.
 - Direction is respected using `trip_id` + `stop_times`:
   - Only stops belonging to the vehicle's `trip_id` are considered.
 - Unknown routes are excluded from analytics (`route_id` not in `routes`).
@@ -36,6 +36,8 @@
   `vehicles | routes | trips | stops | stop_times | shapes`
 - `GET /api/analytics/stop/:stopId`
 - `GET /api/analytics/route/:routeId` (legacy, route start stats)
+- `GET /api/live/stop/:stopId` (live ETAs; see `docs/predictions.md`)
+- `GET /api/analytics/eta-accuracy?days=7` (logged ETAs vs actual passes)
 
 ## Frontend
 - Main page: `src/pages/main.vue`

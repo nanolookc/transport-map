@@ -88,7 +88,21 @@ const chooseTemplateIndex = (days: number[][]) =>
     0,
   );
 
-export const buildAlignedPredictionMinutes = (dayValues: number[][]) => {
+export type AlignedSlot = {
+  /** Median minute of day across the aligned days. */
+  minute: number;
+  /** Minutes observed for this slot, one per day that had it. */
+  samples: number[];
+  /** Median absolute deviation of the samples, minutes. */
+  spread: number;
+};
+
+/**
+ * Align the same service across several days (runs can be missing on some
+ * days) and return one slot per run with its usual time and how much it moves
+ * from day to day. A small spread means the route keeps a fixed timetable.
+ */
+export const buildAlignedPredictionSlots = (dayValues: number[][]): AlignedSlot[] => {
   const days = dayValues
     .map((values) => values.filter(Number.isFinite).sort((a, b) => a - b))
     .filter((values) => values.length > 0);
@@ -111,7 +125,35 @@ export const buildAlignedPredictionMinutes = (dayValues: number[][]) => {
     });
   });
 
-  return samplesBySlot
-    .map((samples) => median(samples))
-    .filter((value): value is number => value !== null);
+  return samplesBySlot.flatMap((samples) => {
+    const minute = median(samples);
+    if (minute === null) return [];
+    const spread = median(samples.map((value) => Math.abs(value - minute))) ?? 0;
+    return [{ minute, samples, spread }];
+  });
+};
+
+export const buildAlignedPredictionMinutes = (dayValues: number[][]) =>
+  buildAlignedPredictionSlots(dayValues).map((slot) => slot.minute);
+
+/**
+ * Whether departures repeat at the same minutes day to day (fixed timetable,
+ * e.g. 23, 501) rather than a frequent service whose minutes drift (tram 9).
+ */
+export const looksScheduled = (
+  slots: AlignedSlot[],
+  { minDays = 3, maxSpreadMinutes = 2.5, maxSpreadOfHeadway = 0.03 } = {},
+) => {
+  const measured = slots.filter((slot) => slot.samples.length >= minDays);
+  if (measured.length < 3 || measured.length < slots.length / 2) return false;
+  const spread = median(measured.map((slot) => slot.spread)) ?? Infinity;
+  // Spread alone is not enough: aligning a frequent service snaps each day to
+  // the nearest slot, so its spread looks small in minutes. Compare it with
+  // the headway. On 30 days of weekday departures from the origin stop,
+  // timetabled routes (23, 501, 50, 29, 101...) sit at 0.1-2.6% of headway,
+  // frequent city routes (tram 9, 3, C-U, 28...) at 5-24%.
+  const headway =
+    median(slots.slice(1).map((slot, index) => slot.minute - slots[index]!.minute)) ?? 0;
+  if (headway <= 0) return false;
+  return spread <= maxSpreadMinutes && spread / headway <= maxSpreadOfHeadway;
 };

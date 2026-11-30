@@ -20,9 +20,14 @@ Iași routes come in two kinds and should be predicted differently:
    (tram 9 and similar). Past times of day say little about today's exact
    minutes; what can be predicted is the gap between vehicles and live ETAs.
 
-Nothing in the data marks which kind a route is yet. Likely signal: how
-consistent the per-run times are across days for that stop (low spread = fixed
-schedule).
+Nothing in the data marks which kind a route is, so it is measured
+(`looksScheduled` in `backend/predictions.ts`): align the departures from the
+origin stop over the last 4 matching days, take each run's day-to-day spread
+(median abs deviation) and compare it with the headway. On 30 days of weekday
+data timetabled routes (23, 501, 50, 29, 101...) sit at 0.1–2.6% of headway,
+frequent city routes (tram 9, 3, C-U, 28...) at 5–24%. Threshold: spread ≤
+2.5 min and ≤ 3% of headway. Spread alone is not enough: a frequent route's
+spread looks small in minutes because every day snaps to the nearest slot.
 
 ## Live ETA
 
@@ -42,10 +47,28 @@ ETA = time to the next stop + Σ p50 travel time of each following stop-to-stop 
   are marked `medium` confidence.
 - Counted from the GPS fix time, not from our fetch: the source lags ~28 s
   (p50), ~55 s (p90).
-- No ETA while the bus waits at the origin terminal: departure time is unknown
-  (see route types above).
-- Observations are stop **exits** (60 m hysteresis), so the ETA is to the bus
-  leaving the stop zone, a little after the doors open.
+- Bus waiting at the origin terminal (`waiting_at_terminal`):
+  - fixed-schedule route: the vehicles waiting longest take the next usual
+    departure slots (`assignTerminalDepartures`), and the ETA is that departure
+    + segment times. `etaKind: "usual_departure"`, `departureAt`, confidence low;
+  - headway route: no ETA, only `waitingSince` ("waiting 6 min").
+- Observations are stop passes (see below) timed 60 m past the stop, so the
+  ETA is to the bus leaving the stop, a little after the doors open.
+
+## Stop passes (`stop_visits`)
+
+Until 2026-11-30 a visit was recorded when a bus left a 60 m circle it had
+entered at 50 m. At 15 s polling a bus that does not stop can cross a 100 m
+circle between two fixes, so ~20% of stop-to-stop segments never got history
+and 31 of 711 stops had no visits in a week.
+
+Now (`backend/stop-passes.ts`, `method = 'progress'`): each fix is projected
+onto the trip shape; a stop is passed when progress crosses stop + 60 m
+between two fixes ≤ 3 min apart, time interpolated between them. Standing
+still moves the anchor time forward, so a dwell is not smeared into the
+pass. The final stop counts when the bus comes within 30 m of the shape end.
+Radius detection (`method = 'zone'`) remains only for vehicles whose trip has
+no shape.
 
 ### Measuring it
 
@@ -88,12 +111,14 @@ last 5 segments. Worse at every horizon (10–20 min p90 206 s → 282 s).
 
 - Long horizons still drift: 20–45 min ahead is within 2 min only ~46% of the
   time and biased early (bus comes ~80 s later than said).
-- Stop detection by radius misses stops between 15 s fixes. Detecting a stop
-  when the projected progress passes it would fill the missing segments at
-  the source (also affects history/analytics).
-- Buses waiting at the origin terminal (~30% of upcoming vehicles at a
-  sample) get no ETA. For fixed-schedule routes the usual departure time
-  could fill it.
 - Some vehicles report no `trip_id` (37 at one sample) and get no ETA.
-- No continuous accuracy tracking: logging issued ETAs and joining them with
-  `stop_visits` later would show real-world error including the first leg.
+- More in `docs/backlog.md`.
+
+### Live accuracy
+
+Every 10 min the worker logs the ETA it would show for each vehicle to the
+1st, 3rd, 6th, 10th, 15th and 25th stop ahead (`eta_predictions`, kept 14
+days). `GET /api/analytics/eta-accuracy?days=7[&routeId=]` joins them with the
+stop passes that followed and reports, per method (`live`, `terminal_usual`)
+and horizon: matched share, median/p90 |error|, bias (positive = bus came
+earlier than said), within 1/2 min.

@@ -139,6 +139,9 @@ type LiveStopArrivals = {
         directionId: number;
         etaSeconds: number | null;
         arrivalAt: string | null;
+        etaKind?: "live" | "usual_departure" | null;
+        departureAt?: string | null;
+        waitingSince?: string | null;
         distanceMeters: number | null;
         status:
             | "arriving"

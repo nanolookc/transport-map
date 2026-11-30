@@ -53,6 +53,10 @@ data class LiveArrival(
     val distanceMeters: Double?,
     val status: String,
     val confidence: String,
+    /** Usual departure from the origin terminal (fixed-schedule routes). */
+    val departureAt: String? = null,
+    /** Since when it has been waiting at the origin terminal. */
+    val waitingSince: String? = null,
 )
 
 data class LiveArrivals(val fetchedAt: String?, val arrivals: List<LiveArrival>)

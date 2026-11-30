@@ -71,6 +71,8 @@ class TransitRepository(cacheDir: File) {
                     etaSeconds = if (item.isNull("etaSeconds")) null else item.optLong("etaSeconds"),
                     distanceMeters = if (item.isNull("distanceMeters")) null else item.optDouble("distanceMeters"),
                     status = item.optString("status"), confidence = item.optString("confidence"),
+                    departureAt = if (item.isNull("departureAt")) null else item.optString("departureAt").ifBlank { null },
+                    waitingSince = if (item.isNull("waitingSince")) null else item.optString("waitingSince").ifBlank { null },
                 )
             },
         )

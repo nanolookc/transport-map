@@ -1,8 +1,13 @@
 import { Elysia } from "elysia";
 import { desc, sql } from "drizzle-orm";
 import type { AnyPgTable } from "drizzle-orm/pg-core";
-import { buildAlignedPredictionMinutes } from "./predictions";
 import {
+  buildAlignedPredictionMinutes,
+  buildAlignedPredictionSlots,
+  looksScheduled,
+} from "./predictions";
+import {
+  etaPredictions,
   routeDailyStats,
   routes,
   shapes,
@@ -24,6 +29,7 @@ import {
   writeSqlClient,
 } from "./db/client";
 import { IngestTracker, startPollLoop, startWatchdog } from "./ingest-loop";
+import { advanceStopPasses, type StopPassAnchor } from "./stop-passes";
 
 type Vehicle = {
   id: number;
@@ -162,6 +168,8 @@ type VehicleLiveState = {
   confidence: "high" | "medium" | "low";
   reason: string;
   effectiveSpeedMps: number | null;
+  /** Since when the vehicle has had this status on this trip. */
+  statusSince: Date | null;
 };
 
 type VehicleProgressSample = {
@@ -200,6 +208,14 @@ const DAY_END_HOUR = 24;
 const RETENTION_DAYS = 30;
 const STOP_RADIUS_METERS = 50;
 const STOP_EXIT_RADIUS_METERS = 60;
+// Usual terminal departures: how far ahead a slot may be, how far behind.
+const TERMINAL_SLOT_LOOKAHEAD_MS = 90 * 60 * 1000;
+const TERMINAL_SLOT_GRACE_MS = 30 * 1000;
+const USUAL_DEPARTURES_REFRESH_MS = 30 * 60 * 1000;
+// Accuracy log: every so often, the ETAs of every vehicle to a few stops ahead.
+const ETA_LOG_INTERVAL_MS = 10 * 60 * 1000;
+const ETA_LOG_STOPS_AHEAD = [1, 3, 6, 10, 15, 25];
+const ETA_LOG_RETENTION_DAYS = 14;
 const LIVE_STALE_AFTER_MS = 2 * 60 * 1000;
 const LIVE_MAX_FIX_LAG_MS = 2 * 60 * 1000;
 const LIVE_OFF_ROUTE_METERS = 150;
@@ -238,6 +254,13 @@ const routeInfoById = new Map<number, RouteInfo>();
 const vehicleLiveStateById = new Map<number, VehicleLiveState>();
 const vehicleProgressHistoryById = new Map<number, VehicleProgressSample[]>();
 const segmentStatsByKey = new Map<string, SegmentStat>();
+// Last position along its trip per vehicle, for progress-based stop passes.
+const stopPassAnchorByVehicle = new Map<number, StopPassAnchor>();
+// route|direction|origin stop -> usual departure minutes today (fixed-schedule routes only)
+let usualDeparturesByKey = new Map<string, number[]>();
+let usualDeparturesDayKey: string | null = null;
+let usualDeparturesLoadedAtMs = 0;
+let lastEtaLogAtMs = 0;
 let latestVehiclesCache: Vehicle[] = [];
 let latestVehiclesFetchedAt: Date | null = null;
 let lastDbErrorAt: Date | null = null;
@@ -665,6 +688,11 @@ const cleanupOldSnapshots = async () => {
   await db
     .delete(vehicleProgressSamples)
     .where(sql`${vehicleProgressSamples.fetchedAt} < ${progressCutoff}`);
+  const etaCutoff = new Date();
+  etaCutoff.setDate(etaCutoff.getDate() - ETA_LOG_RETENTION_DAYS);
+  await db
+    .delete(etaPredictions)
+    .where(sql`${etaPredictions.predictedAt} < ${etaCutoff}`);
 };
 
 const toRadians = (value: number) => (value * Math.PI) / 180;
@@ -949,6 +977,7 @@ const upsertLiveVehicleStates = async (states: VehicleLiveState[]) => {
           confidence: state.confidence,
           reason: state.reason,
           effectiveSpeedMps: state.effectiveSpeedMps,
+          statusSince: state.statusSince,
           updatedAt,
         })),
       )
@@ -971,6 +1000,7 @@ const upsertLiveVehicleStates = async (states: VehicleLiveState[]) => {
           confidence: sql`excluded.confidence`,
           reason: sql`excluded.reason`,
           effectiveSpeedMps: sql`excluded.effective_speed_mps`,
+          statusSince: sql`excluded.status_since`,
           updatedAt: sql`excluded.updated_at`,
         },
       });
@@ -1022,6 +1052,7 @@ const rowToLiveState = (row: typeof vehicleLiveStates.$inferSelect) => ({
   confidence: row.confidence as "high" | "medium" | "low",
   reason: row.reason,
   effectiveSpeedMps: row.effectiveSpeedMps,
+  statusSince: row.statusSince,
 });
 
 const loadPersistedLiveStates = async () => {
@@ -1068,7 +1099,7 @@ const getTripTerminalDistances = (tripId: string) => {
 const classifyLiveVehicleState = (
   vehicle: Vehicle,
   fetchedAt: Date,
-): VehicleLiveState => {
+): Omit<VehicleLiveState, "statusSince"> => {
   const vehicleTimestamp = parseTimestamp(vehicle.timestamp);
   const base = {
     vehicleId: vehicle.id,
@@ -1279,7 +1310,18 @@ const updateLiveVehicleStates = (fetchedAt: Date, vehicles: Vehicle[]) => {
   const states: VehicleLiveState[] = [];
   vehicles.forEach((vehicle) => {
     seenVehicleIds.add(vehicle.id);
-    const state = classifyLiveVehicleState(vehicle, fetchedAt);
+    const classified = classifyLiveVehicleState(vehicle, fetchedAt);
+    const previous = vehicleLiveStateById.get(vehicle.id);
+    const state: VehicleLiveState = {
+      ...classified,
+      statusSince:
+        previous &&
+        previous.statusSince &&
+        previous.status === classified.status &&
+        previous.tripId === classified.tripId
+          ? previous.statusSince
+          : (classified.vehicleTimestamp ?? fetchedAt),
+    };
     vehicleLiveStateById.set(vehicle.id, state);
     states.push(state);
     appendVehicleProgressSample(vehicle.id, {
@@ -1300,21 +1342,90 @@ const updateLiveVehicleStates = (fetchedAt: Date, vehicles: Vehicle[]) => {
   return states;
 };
 
-const recordStopVisits = async (fetchedAt: Date, vehicles: Vehicle[]) => {
-  if (stopsCache.length === 0) return;
-  const events: Array<{
-    stopId: number;
-    routeId: number | null;
-    tripId: string | null;
-    vehicleId: number;
-    observedAt: Date;
-    fetchedAt: Date;
-    latitude: number;
-    longitude: number;
-    distanceMeters: number;
-  }> = [];
+type StopVisitEvent = {
+  stopId: number;
+  routeId: number | null;
+  tripId: string | null;
+  vehicleId: number;
+  observedAt: Date;
+  fetchedAt: Date;
+  latitude: number;
+  longitude: number;
+  distanceMeters: number;
+  method: "zone" | "progress";
+};
 
+const detectProgressStopPasses = (
+  states: VehicleLiveState[],
+  fetchedAt: Date,
+): { events: StopVisitEvent[]; handledVehicleIds: Set<number> } => {
+  const events: StopVisitEvent[] = [];
+  const handledVehicleIds = new Set<number>();
+  const unusable = new Set<VehicleLiveStatus>(["stale", "unknown", "off_route"]);
+  states.forEach((state) => {
+    const { tripId, progressMeters } = state;
+    if (!tripId || progressMeters === null || unusable.has(state.status)) {
+      // Signal lost for a moment: keep the anchor so the gap can be bridged.
+      if (state.status !== "stale") stopPassAnchorByVehicle.delete(state.vehicleId);
+      return;
+    }
+    const projections = stopProjectionsByTripId.get(tripId);
+    const tripInfo = tripByIdCache.get(tripId);
+    const geometry = tripInfo ? shapeGeometryById.get(tripInfo.shapeId) : undefined;
+    if (!projections || projections.length === 0 || !geometry) return;
+    handledVehicleIds.add(state.vehicleId);
+    const passes = advanceStopPasses(
+      stopPassAnchorByVehicle,
+      {
+        vehicleId: state.vehicleId,
+        tripId,
+        progressMeters,
+        atMs: (state.vehicleTimestamp ?? fetchedAt).getTime(),
+      },
+      projections,
+      geometry.totalMeters,
+    );
+    passes.forEach((pass) => {
+      const stop = stopById.get(pass.stopId);
+      if (!stop || state.latitude === null || state.longitude === null) return;
+      events.push({
+        stopId: pass.stopId,
+        routeId: state.routeId,
+        tripId,
+        vehicleId: state.vehicleId,
+        observedAt: new Date(pass.atMs),
+        fetchedAt,
+        latitude: state.latitude,
+        longitude: state.longitude,
+        distanceMeters: haversineMeters(
+          state.latitude,
+          state.longitude,
+          stop.stop_lat,
+          stop.stop_lon,
+        ),
+        method: "progress",
+      });
+    });
+  });
+  const live = new Set(states.map((state) => state.vehicleId));
+  stopPassAnchorByVehicle.forEach((_anchor, vehicleId) => {
+    if (!live.has(vehicleId)) stopPassAnchorByVehicle.delete(vehicleId);
+  });
+  return { events, handledVehicleIds };
+};
+
+const recordStopVisits = async (
+  fetchedAt: Date,
+  vehicles: Vehicle[],
+  liveStates: VehicleLiveState[],
+) => {
+  if (stopsCache.length === 0) return;
+  const { events, handledVehicleIds } = detectProgressStopPasses(liveStates, fetchedAt);
+
+  // Radius detection only for vehicles the progress method cannot follow
+  // (no shape or projection for their trip).
   vehicles.forEach((vehicle) => {
+    if (handledVehicleIds.has(vehicle.id)) return;
     if (
       typeof vehicle.latitude !== "number" ||
       typeof vehicle.longitude !== "number" ||
@@ -1360,6 +1471,7 @@ const recordStopVisits = async (fetchedAt: Date, vehicles: Vehicle[]) => {
             latitude: lat,
             longitude: lon,
             distanceMeters: distance,
+            method: "zone",
           });
         }
         return;
@@ -1427,8 +1539,12 @@ const pollVehicles = async (tracker: IngestTracker) => {
     upsertRouteDailyStats(fetchedAt, vehicles),
   );
   await dbStage(tracker, "write-stop-visits", () =>
-    recordStopVisits(fetchedAt, vehicles),
+    recordStopVisits(fetchedAt, vehicles, liveStates),
   );
+  if (fetchedAt.getTime() - lastEtaLogAtMs >= ETA_LOG_INTERVAL_MS) {
+    lastEtaLogAtMs = fetchedAt.getTime();
+    await dbStage(tracker, "write-eta-log", () => logEtaPredictions(fetchedAt));
+  }
   markDbSuccess();
 };
 
@@ -1850,6 +1966,7 @@ const computeStrictEtaToStop = ({
   projections,
   targetStop,
   fetchedAt,
+  departAt,
 }: {
   state: VehicleLiveState;
   routeId: number;
@@ -1857,6 +1974,8 @@ const computeStrictEtaToStop = ({
   projections: StopProjection[];
   targetStop: StopProjection;
   fetchedAt: Date;
+  /** Vehicle waits at the origin terminal and is expected to leave then. */
+  departAt?: Date;
 }) => {
   if (state.progressMeters === null) {
     return {
@@ -1867,7 +1986,7 @@ const computeStrictEtaToStop = ({
     };
   }
   const remainingMeters = targetStop.shapeDistanceMeters - state.progressMeters;
-  if (remainingMeters <= LIVE_ARRIVING_METERS) {
+  if (!departAt && remainingMeters <= LIVE_ARRIVING_METERS) {
     return {
       etaSeconds: 0,
       arrivalAt: fetchedAt.toISOString(),
@@ -1891,7 +2010,7 @@ const computeStrictEtaToStop = ({
       missingSegment: null,
     };
   }
-  const nextStopIndex = currentIndex < 0 ? targetIndex : currentIndex;
+  const nextStopIndex = departAt ? 0 : currentIndex < 0 ? targetIndex : currentIndex;
   if (nextStopIndex > targetIndex) {
     return {
       etaSeconds: null,
@@ -1907,8 +2026,9 @@ const computeStrictEtaToStop = ({
     state.vehicleTimestamp === null
       ? null
       : fetchedAt.getTime() - state.vehicleTimestamp.getTime();
-  const positionAt =
-    fixLagMs !== null && fixLagMs >= 0 && fixLagMs <= LIVE_MAX_FIX_LAG_MS
+  const positionAt = departAt
+    ? departAt
+    : fixLagMs !== null && fixLagMs >= 0 && fixLagMs <= LIVE_MAX_FIX_LAG_MS
       ? state.vehicleTimestamp!
       : fetchedAt;
 
@@ -1918,7 +2038,10 @@ const computeStrictEtaToStop = ({
     nextStop.shapeDistanceMeters - state.progressMeters,
   );
   let etaSeconds: number;
-  if (state.effectiveSpeedMps) {
+  if (departAt) {
+    // Visits are stop exits, so leaving the origin is the origin "visit".
+    etaSeconds = 0;
+  } else if (state.effectiveSpeedMps) {
     etaSeconds = toNextStopMeters / state.effectiveSpeedMps;
   } else {
     // Stopped (lights, traffic) or too few samples for a speed: take the
@@ -2033,9 +2156,297 @@ const computeStrictEtaToStop = ({
   };
 };
 
+// --- Usual departures from the origin terminal ------------------------------
+// A bus waiting at its first stop has no live ETA: we cannot know when it
+// leaves. Fixed-schedule routes (23, 501, ...) leave at the same minutes every
+// day, so for them the usual departure times stand in. Frequent routes (tram
+// 9, ...) drift too much for that; those only show how long the bus has waited.
+
+const originKey = (routeId: number, directionId: number, stopId: number) =>
+  `${routeId}|${directionId}|${stopId}`;
+
+const loadUsualDepartures = async (now = new Date()) => {
+  const originStopIds = new Set<number>();
+  stopProjectionsByTripId.forEach((projections) => {
+    if (projections[0]) originStopIds.add(projections[0].stopId);
+  });
+  if (originStopIds.size === 0) return;
+  const since = new Date(now);
+  since.setDate(since.getDate() - PREDICTION_HISTORY_DAYS);
+  since.setHours(0, 0, 0, 0);
+  const todayStart = new Date(now);
+  todayStart.setHours(0, 0, 0, 0);
+  const rows = await db.execute<{ tripId: string; stopId: number; observedAt: Date }>(sql`
+    select trip_id as "tripId", stop_id as "stopId", observed_at as "observedAt"
+    from stop_visits
+    where observed_at >= ${since}
+      and observed_at < ${todayStart}
+      and trip_id is not null
+      and stop_id in (${sql.join(Array.from(originStopIds).map((id) => sql`${id}`), sql`, `)})
+  `);
+
+  // key -> service day -> departure minutes
+  const byKey = new Map<string, Map<string, number[]>>();
+  rows.forEach((row) => {
+    const projections = stopProjectionsByTripId.get(row.tripId);
+    const trip = tripByIdCache.get(row.tripId);
+    if (!projections?.[0] || projections[0].stopId !== row.stopId || !trip) return;
+    const observedAt = new Date(row.observedAt);
+    const key = originKey(trip.routeId, trip.directionId, row.stopId);
+    const days = byKey.get(key) ?? byKey.set(key, new Map()).get(key)!;
+    const day = localDateKey(observedAt);
+    (days.get(day) ?? days.set(day, []).get(day)!).push(timeToMinutes(observedAt));
+  });
+
+  const weekday = now.getDay();
+  const dayType = getDayType(now);
+  const next = new Map<string, number[]>();
+  byKey.forEach((days, key) => {
+    const dayKeys = Array.from(days.keys()).sort().reverse();
+    const sameWeekday = dayKeys.filter(
+      (day) => new Date(`${day}T12:00:00`).getDay() === weekday,
+    );
+    const chosen =
+      sameWeekday.length >= PREDICTION_MIN_SAME_WEEKDAY_DAYS
+        ? sameWeekday.slice(0, 4)
+        : dayKeys
+            .filter((day) => getDayType(new Date(`${day}T12:00:00`)) === dayType)
+            .slice(0, 4);
+    if (chosen.length < PREDICTION_MIN_SAME_WEEKDAY_DAYS) return;
+    const slots = buildAlignedPredictionSlots(chosen.map((day) => days.get(day)!));
+    if (!looksScheduled(slots)) return;
+    next.set(
+      key,
+      slots.filter((slot) => slot.samples.length >= 2).map((slot) => slot.minute),
+    );
+  });
+  usualDeparturesByKey = next;
+  usualDeparturesDayKey = localDateKey(now);
+  usualDeparturesLoadedAtMs = now.getTime();
+};
+
+const ensureUsualDeparturesLoaded = async () => {
+  const now = new Date();
+  if (
+    usualDeparturesDayKey === localDateKey(now) &&
+    now.getTime() - usualDeparturesLoadedAtMs < USUAL_DEPARTURES_REFRESH_MS
+  ) {
+    return;
+  }
+  // Set first so concurrent requests do not all reload; retried next window.
+  usualDeparturesLoadedAtMs = now.getTime();
+  usualDeparturesDayKey = localDateKey(now);
+  await loadUsualDepartures(now).catch((error) => {
+    markDbError(error);
+    console.error("Usual departures load failed", error);
+  });
+};
+
+const isFreshLiveState = (state: VehicleLiveState, now: number) =>
+  now - state.fetchedAt.getTime() <= LIVE_STALE_AFTER_MS;
+
+/**
+ * Expected departure for each vehicle waiting at the origin terminal of a
+ * fixed-schedule route: the vehicles waiting longest take the next usual
+ * departure slots in order.
+ */
+const assignTerminalDepartures = (now: Date) => {
+  const waitingByKey = new Map<string, VehicleLiveState[]>();
+  vehicleLiveStateById.forEach((state) => {
+    if (state.status !== "waiting_at_terminal" || !isFreshLiveState(state, now.getTime())) return;
+    if (!state.tripId || state.routeId === null || state.directionId === null) return;
+    const origin = stopProjectionsByTripId.get(state.tripId)?.[0];
+    if (!origin) return;
+    const key = originKey(state.routeId, state.directionId, origin.stopId);
+    if (!usualDeparturesByKey.has(key)) return;
+    (waitingByKey.get(key) ?? waitingByKey.set(key, []).get(key)!).push(state);
+  });
+
+  const departures = new Map<number, Date>();
+  const midnight = new Date(now);
+  midnight.setHours(0, 0, 0, 0);
+  waitingByKey.forEach((waiting, key) => {
+    const slots = usualDeparturesByKey
+      .get(key)!
+      .map((minute) => new Date(midnight.getTime() + minute * 60_000))
+      .filter(
+        (at) =>
+          at.getTime() >= now.getTime() - TERMINAL_SLOT_GRACE_MS &&
+          at.getTime() <= now.getTime() + TERMINAL_SLOT_LOOKAHEAD_MS,
+      );
+    waiting
+      .sort(
+        (a, b) =>
+          (a.statusSince?.getTime() ?? 0) - (b.statusSince?.getTime() ?? 0) ||
+          a.vehicleId - b.vehicleId,
+      )
+      .forEach((state, index) => {
+        const slot = slots[index];
+        if (slot) departures.set(state.vehicleId, slot);
+      });
+  });
+  return departures;
+};
+
+type LiveArrival = {
+  vehicleId: number;
+  routeId: number;
+  routeShortName: string | null;
+  routeLongName: string | null;
+  routeColor: string | null;
+  tripId: string;
+  directionId: number;
+  etaSeconds: number | null;
+  arrivalAt: string | null;
+  /** "live": from the vehicle's position; "usual_departure": from the usual departure time at the terminal. */
+  etaKind: "live" | "usual_departure" | null;
+  /** Expected departure from the origin terminal (fixed-schedule routes). */
+  departureAt: string | null;
+  /** Since when the vehicle has been waiting at the origin terminal. */
+  waitingSince: string | null;
+  distanceMeters: number | null;
+  status: VehicleLiveStatus;
+  confidence: "high" | "medium" | "low";
+  reason: string;
+  vehicleTimestamp: string | null;
+  fetchedAt: string;
+  estimatedSegments: number;
+  debug: {
+    progressMeters: number | null;
+    targetStopMeters: number | null;
+    distanceFromShapeMeters: number | null;
+    effectiveSpeedMps: number | null;
+    stopSequence: number | null;
+    missingSegment: {
+      fromStopId: number;
+      toStopId: number;
+      dayType: string;
+      hourOfDay: number;
+    } | null;
+  };
+};
+
+const LIVE_UNUSABLE_STATUSES = new Set<VehicleLiveStatus>([
+  "stale",
+  "unknown",
+  "off_route",
+  "arrived_terminal",
+]);
+
+/** The arrival of one vehicle at one stop of its trip, or why there is none. */
+const buildVehicleArrival = (
+  state: VehicleLiveState,
+  targetStop: StopProjection,
+  fetchedAt: Date,
+  terminalDepartures: Map<number, Date>,
+): LiveArrival | "passed" | "unusable" => {
+  const routeId = state.routeId;
+  const projections = state.tripId ? stopProjectionsByTripId.get(state.tripId) : undefined;
+  if (
+    !state.tripId ||
+    !projections ||
+    routeId === null ||
+    state.directionId === null ||
+    !isFreshLiveState(state, Date.now()) ||
+    LIVE_UNUSABLE_STATUSES.has(state.status) ||
+    state.progressMeters === null ||
+    state.distanceFromShapeMeters === null
+  ) {
+    return "unusable";
+  }
+
+  const remainingMeters = targetStop.shapeDistanceMeters - state.progressMeters;
+  if (remainingMeters < -LIVE_ARRIVING_METERS) return "passed";
+
+  let status = state.status;
+  let etaSeconds: number | null = null;
+  let arrivalAt: string | null = null;
+  let etaKind: LiveArrival["etaKind"] = null;
+  let departureAt: string | null = null;
+  let reason = state.reason;
+  const normalizedRemainingMeters = Math.max(0, remainingMeters);
+  const waiting = state.status === "waiting_at_terminal";
+  const departAt = waiting ? terminalDepartures.get(state.vehicleId) : undefined;
+
+  const strictEta = computeStrictEtaToStop({
+    state,
+    routeId,
+    directionId: state.directionId,
+    projections,
+    targetStop,
+    fetchedAt,
+    departAt,
+  });
+
+  if (!waiting && normalizedRemainingMeters <= LIVE_ARRIVING_METERS) {
+    status = "arriving";
+    etaSeconds = strictEta.etaSeconds;
+    arrivalAt = strictEta.arrivalAt;
+    etaKind = "live";
+    reason = strictEta.reason;
+  } else if (state.status === "moving" || state.status === "stopped_on_route") {
+    etaSeconds = strictEta.etaSeconds;
+    arrivalAt = strictEta.arrivalAt;
+    etaKind = etaSeconds === null ? null : "live";
+    reason = strictEta.reason;
+  } else if (waiting && departAt) {
+    etaSeconds = strictEta.etaSeconds;
+    arrivalAt = strictEta.arrivalAt;
+    etaKind = etaSeconds === null ? null : "usual_departure";
+    departureAt = departAt.toISOString();
+    reason = `waiting at the origin terminal; usually departs at ${minutesToTime(
+      timeToMinutes(departAt),
+    )}. ${strictEta.reason}`;
+  } else if (waiting) {
+    reason =
+      "vehicle is waiting at the origin terminal; the route has no fixed timetable, ETA starts after departure";
+  }
+
+  const estimatedSegments = strictEta.estimatedSegments ?? 0;
+  let confidence = state.confidence;
+  if (etaSeconds === null && status !== "arriving") confidence = "low";
+  else if (etaKind === "usual_departure") confidence = "low";
+  else if (estimatedSegments > 0 && confidence === "high") confidence = "medium";
+
+  const routeInfo = routeInfoById.get(routeId);
+  return {
+    vehicleId: state.vehicleId,
+    routeId,
+    routeShortName: routeInfo?.routeShortName ?? null,
+    routeLongName: routeInfo?.routeLongName ?? null,
+    routeColor: routeInfo?.routeColor ?? null,
+    tripId: state.tripId,
+    directionId: state.directionId,
+    etaSeconds,
+    arrivalAt,
+    etaKind,
+    departureAt,
+    waitingSince: waiting ? (state.statusSince?.toISOString() ?? null) : null,
+    distanceMeters: Math.round(normalizedRemainingMeters),
+    status,
+    confidence,
+    reason,
+    vehicleTimestamp: state.vehicleTimestamp?.toISOString() ?? null,
+    fetchedAt: fetchedAt.toISOString(),
+    estimatedSegments,
+    debug: {
+      progressMeters: Math.round(state.progressMeters),
+      targetStopMeters: Math.round(targetStop.shapeDistanceMeters),
+      distanceFromShapeMeters: Math.round(state.distanceFromShapeMeters),
+      effectiveSpeedMps:
+        state.effectiveSpeedMps === null
+          ? null
+          : Math.round(state.effectiveSpeedMps * 100) / 100,
+      stopSequence: targetStop.stopSequence,
+      missingSegment: strictEta.missingSegment,
+    },
+  };
+};
+
 const buildLiveStopArrivals = async (stopId: number) => {
   await ensureStaticCachesLoaded();
   await ensureSegmentStatsLoaded();
+  await ensureUsualDeparturesLoaded();
   const stop = stopById.get(stopId);
   if (!stop) return null;
 
@@ -2055,145 +2466,25 @@ const buildLiveStopArrivals = async (stopId: number) => {
   }
 
   const candidateTrips = tripIdsByStopId.get(stopId) ?? new Set<string>();
-  const arrivals: Array<{
-    vehicleId: number;
-    routeId: number;
-    routeShortName: string | null;
-    routeLongName: string | null;
-    routeColor: string | null;
-    tripId: string;
-    directionId: number;
-    etaSeconds: number | null;
-    arrivalAt: string | null;
-    distanceMeters: number | null;
-    status: VehicleLiveStatus;
-    confidence: "high" | "medium" | "low";
-    reason: string;
-    vehicleTimestamp: string | null;
-    fetchedAt: string;
-    debug: {
-      progressMeters: number | null;
-      targetStopMeters: number | null;
-      distanceFromShapeMeters: number | null;
-      effectiveSpeedMps: number | null;
-      stopSequence: number | null;
-      missingSegment: {
-        fromStopId: number;
-        toStopId: number;
-        dayType: string;
-        hourOfDay: number;
-      } | null;
-    };
-  }> = [];
+  const terminalDepartures = assignTerminalDepartures(new Date());
+  const arrivals: LiveArrival[] = [];
   let excludedPassedStop = 0;
   let excludedUnusableState = 0;
 
   vehicleLiveStateById.forEach((state) => {
     if (!state.tripId || !candidateTrips.has(state.tripId)) return;
-    const routeId = state.routeId;
-    if (routeId === null || state.directionId === null) return;
-    const projections = stopProjectionsByTripId.get(state.tripId);
-    const targetStop = projections?.find((value) => value.stopId === stopId);
+    const targetStop = stopProjectionsByTripId
+      .get(state.tripId)
+      ?.find((value) => value.stopId === stopId);
     if (!targetStop) return;
-
-    const unusableStatuses = new Set<VehicleLiveStatus>([
-      "stale",
-      "unknown",
-      "off_route",
-      "arrived_terminal",
-    ]);
-    const liveStateStale =
-      Date.now() - state.fetchedAt.getTime() > LIVE_STALE_AFTER_MS;
-    if (
-      liveStateStale ||
-      unusableStatuses.has(state.status) ||
-      state.progressMeters === null ||
-      state.distanceFromShapeMeters === null
-    ) {
-      excludedUnusableState += 1;
-      return;
-    }
-
-    const remainingMeters = targetStop.shapeDistanceMeters - state.progressMeters;
-    if (remainingMeters < -LIVE_ARRIVING_METERS) {
-      excludedPassedStop += 1;
-      return;
-    }
-
-    let status = state.status;
-    let etaSeconds: number | null = null;
-    let arrivalAt: string | null = null;
-    let reason = state.reason;
-    const normalizedRemainingMeters = Math.max(0, remainingMeters);
-
-    const strictEta = computeStrictEtaToStop({
-      state,
-      routeId,
-      directionId: state.directionId,
-      projections,
-      targetStop,
-      fetchedAt: latest.fetchedAt,
-    });
-
-    if (normalizedRemainingMeters <= LIVE_ARRIVING_METERS) {
-      status = "arriving";
-      etaSeconds = strictEta.etaSeconds;
-      arrivalAt = strictEta.arrivalAt;
-      reason = strictEta.reason;
-    } else if (
-      state.status === "moving" ||
-      state.status === "stopped_on_route"
-    ) {
-      etaSeconds = strictEta.etaSeconds;
-      arrivalAt = strictEta.arrivalAt;
-      reason = strictEta.reason;
-    } else if (state.status === "waiting_at_terminal") {
-      reason =
-        "vehicle is waiting at the origin terminal; ETA starts after departure";
-    }
-
-    const routeInfo = routeInfoById.get(routeId);
-    arrivals.push({
-      vehicleId: state.vehicleId,
-      routeId,
-      routeShortName: routeInfo?.routeShortName ?? null,
-      routeLongName: routeInfo?.routeLongName ?? null,
-      routeColor: routeInfo?.routeColor ?? null,
-      tripId: state.tripId,
-      directionId: state.directionId,
-      etaSeconds,
-      arrivalAt,
-      distanceMeters: Math.round(normalizedRemainingMeters),
-      status,
-      confidence:
-        etaSeconds === null && status !== "arriving"
-          ? "low"
-          : (strictEta.estimatedSegments ?? 0) > 0 && state.confidence === "high"
-            ? "medium"
-            : state.confidence,
-      reason,
-      vehicleTimestamp: state.vehicleTimestamp?.toISOString() ?? null,
-      fetchedAt: latest.fetchedAt.toISOString(),
-      debug: {
-        progressMeters:
-          state.progressMeters === null ? null : Math.round(state.progressMeters),
-        targetStopMeters: Math.round(targetStop.shapeDistanceMeters),
-        distanceFromShapeMeters:
-          state.distanceFromShapeMeters === null
-            ? null
-            : Math.round(state.distanceFromShapeMeters),
-        effectiveSpeedMps:
-          state.effectiveSpeedMps === null
-            ? null
-            : Math.round(state.effectiveSpeedMps * 100) / 100,
-        stopSequence: targetStop.stopSequence,
-        missingSegment: strictEta.missingSegment,
-      },
-    });
+    const arrival = buildVehicleArrival(state, targetStop, latest.fetchedAt, terminalDepartures);
+    if (arrival === "passed") excludedPassedStop += 1;
+    else if (arrival === "unusable") excludedUnusableState += 1;
+    else arrivals.push(arrival);
   });
 
   arrivals.sort((a, b) => {
-    const rank = (arrival: (typeof arrivals)[number]) => {
+    const rank = (arrival: LiveArrival) => {
       if (arrival.status === "arriving") return 0;
       if (arrival.etaSeconds !== null) return 1;
       if (arrival.status === "stopped_on_route") return 2;
@@ -2217,6 +2508,51 @@ const buildLiveStopArrivals = async (stopId: number) => {
       excludedUnusableState,
     },
   };
+};
+
+/**
+ * Accuracy log: the ETAs we would show right now for every vehicle to a few
+ * stops ahead of it. Joined later with stop_visits (same vehicle, trip, stop)
+ * this gives the real error, first partial leg and GPS lag included.
+ */
+const logEtaPredictions = async (fetchedAt: Date) => {
+  await ensureUsualDeparturesLoaded();
+  const terminalDepartures = assignTerminalDepartures(fetchedAt);
+  const rows: Array<typeof etaPredictions.$inferInsert> = [];
+  vehicleLiveStateById.forEach((state) => {
+    if (!state.tripId || state.progressMeters === null) return;
+    const projections = stopProjectionsByTripId.get(state.tripId);
+    if (!projections) return;
+    const progress = state.progressMeters;
+    const nextIndex = projections.findIndex(
+      (projection) => projection.shapeDistanceMeters > progress + LIVE_ARRIVING_METERS,
+    );
+    if (nextIndex < 0) return;
+    ETA_LOG_STOPS_AHEAD.forEach((ahead) => {
+      const targetStop = projections[nextIndex + ahead - 1];
+      if (!targetStop) return;
+      const arrival = buildVehicleArrival(state, targetStop, fetchedAt, terminalDepartures);
+      if (typeof arrival === "string" || arrival.etaSeconds === null || !arrival.etaKind) return;
+      rows.push({
+        predictedAt: fetchedAt,
+        vehicleId: state.vehicleId,
+        routeId: arrival.routeId,
+        directionId: arrival.directionId,
+        tripId: arrival.tripId,
+        stopId: targetStop.stopId,
+        stopSequence: targetStop.stopSequence,
+        stopsAhead: ahead,
+        etaSeconds: arrival.etaSeconds,
+        predictedArrivalAt: new Date(arrival.arrivalAt!),
+        vehicleStatus: state.status,
+        confidence: arrival.confidence,
+        method: arrival.etaKind === "usual_departure" ? "terminal_usual" : "live",
+        estimatedSegments: arrival.estimatedSegments,
+      });
+    });
+  });
+  if (rows.length === 0) return;
+  await chunkedInsert(writeDb, etaPredictions, rows, 500);
 };
 
 const app = new Elysia()
@@ -2247,6 +2583,67 @@ const app = new Elysia()
       state,
       history: vehicleProgressHistoryById.get(vehicleId) ?? [],
     });
+  })
+  /**
+   * Real-world accuracy of the ETAs we showed: logged predictions joined with
+   * the stop passes that followed. error = predicted - actual (s); positive
+   * means the bus came earlier than we said.
+   */
+  .get("/api/analytics/eta-accuracy", async ({ query }) => {
+    const days = Math.min(14, Math.max(1, Number(query.days ?? 7) || 7));
+    const routeId = query.routeId === undefined ? null : Number(query.routeId);
+    const since = new Date(Date.now() - days * 86_400_000);
+    const rows = await db.execute<Record<string, unknown>>(sql`
+      with predictions as (
+        select * from eta_predictions
+        where predicted_at >= ${since}
+          ${routeId !== null && Number.isFinite(routeId) ? sql`and route_id = ${routeId}` : sql``}
+      ),
+      matched as (
+        select distinct on (p.id)
+          p.id, p.method, p.eta_seconds, p.estimated_segments,
+          extract(epoch from (p.predicted_arrival_at - v.observed_at)) as error_s
+        from predictions p
+        join stop_visits v
+          on v.vehicle_id = p.vehicle_id
+         and v.trip_id = p.trip_id
+         and v.stop_id = p.stop_id
+         and v.observed_at >= p.predicted_at - interval '2 minutes'
+         and v.observed_at < p.predicted_at + interval '3 hours'
+        order by p.id, v.observed_at
+      ),
+      bucketed as (
+        select
+          predictions.method,
+          case
+            when predictions.eta_seconds < 300 then '0-5 min'
+            when predictions.eta_seconds < 600 then '5-10 min'
+            when predictions.eta_seconds < 1200 then '10-20 min'
+            when predictions.eta_seconds < 2700 then '20-45 min'
+            else '45+ min'
+          end as horizon,
+          matched.error_s
+        from predictions
+        left join matched on matched.id = predictions.id
+      )
+      select
+        method,
+        horizon,
+        count(*)::integer as predictions,
+        count(error_s)::integer as matched,
+        round(percentile_cont(0.5) within group (order by abs(error_s)))::integer as "medianAbsErrorS",
+        round(percentile_cont(0.9) within group (order by abs(error_s)))::integer as "p90AbsErrorS",
+        round(percentile_cont(0.5) within group (order by error_s))::integer as "biasS",
+        round(100.0 * count(*) filter (where abs(error_s) <= 60) / nullif(count(error_s), 0), 1)::float as "within1MinPct",
+        round(100.0 * count(*) filter (where abs(error_s) <= 120) / nullif(count(error_s), 0), 1)::float as "within2MinPct",
+        round(100.0 * count(*) filter (where error_s > 60) / nullif(count(error_s), 0), 1)::float as "busEarlyOver1MinPct"
+      from bucketed
+      group by method, horizon
+      order by method, min(case horizon
+        when '0-5 min' then 0 when '5-10 min' then 1 when '10-20 min' then 2
+        when '20-45 min' then 3 else 4 end)
+    `);
+    return Response.json({ days, routeId, since: since.toISOString(), rows });
   })
   .get("/api/health", async () => {
     const dbOk = await checkDbHealth();
@@ -2611,6 +3008,7 @@ if (INGEST_ENABLED) {
   await startupStage("startup:static-caches", () => ensureStaticCachesLoaded());
   await startupStage("startup:progress-samples", () => loadRecentProgressSamples());
   await startupStage("startup:segment-stats", () => ensureSegmentStatsLoaded());
+  await startupStage("startup:usual-departures", () => ensureUsualDeparturesLoaded());
   scheduleLoop();
   scheduleStaticRefresh();
   scheduleSegmentStatsRefresh();

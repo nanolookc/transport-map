@@ -122,6 +122,9 @@ export const stopVisits = pgTable(
         latitude: doublePrecision("latitude").notNull(),
         longitude: doublePrecision("longitude").notNull(),
         distanceMeters: doublePrecision("distance_meters").notNull(),
+        // "zone": left a 60m circle around the stop (until 2026-11-30).
+        // "progress": progress along the trip shape passed the stop + 60m.
+        method: text("method").notNull().default("zone"),
     },
     (table) => ({
         stopIdx: index("stop_visits_stop_id_idx").on(table.stopId),
@@ -167,6 +170,8 @@ export const vehicleLiveStates = pgTable(
         confidence: text("confidence").notNull(),
         reason: text("reason").notNull(),
         effectiveSpeedMps: doublePrecision("effective_speed_mps"),
+        // Since when the vehicle has had this status on this trip.
+        statusSince: timestamp("status_since", { withTimezone: true }),
         updatedAt: timestamp("updated_at", { withTimezone: true })
             .defaultNow()
             .notNull(),
@@ -274,5 +279,39 @@ export const stopSegmentStats = pgTable(
                 table.hourOfDay,
             ],
         }),
+    }),
+);
+
+/** ETAs the worker issued, sampled, to measure live accuracy against stop_visits. */
+export const etaPredictions = pgTable(
+    "eta_predictions",
+    {
+        id: bigserial("id", { mode: "number" }).primaryKey(),
+        predictedAt: timestamp("predicted_at", { withTimezone: true }).notNull(),
+        vehicleId: integer("vehicle_id").notNull(),
+        routeId: integer("route_id").notNull(),
+        directionId: integer("direction_id").notNull(),
+        tripId: text("trip_id").notNull(),
+        stopId: integer("stop_id").notNull(),
+        stopSequence: integer("stop_sequence").notNull(),
+        stopsAhead: integer("stops_ahead").notNull(),
+        etaSeconds: integer("eta_seconds").notNull(),
+        predictedArrivalAt: timestamp("predicted_arrival_at", {
+            withTimezone: true,
+        }).notNull(),
+        vehicleStatus: text("vehicle_status").notNull(),
+        confidence: text("confidence").notNull(),
+        // "live": moving/stopped vehicle; "terminal_usual": waiting at the
+        // origin terminal, departure taken from usual departure times.
+        method: text("method").notNull(),
+        estimatedSegments: integer("estimated_segments").notNull(),
+    },
+    (table) => ({
+        predictedIdx: index("eta_predictions_predicted_at_idx").on(table.predictedAt),
+        matchIdx: index("eta_predictions_match_idx").on(
+            table.vehicleId,
+            table.tripId,
+            table.stopId,
+        ),
     }),
 );

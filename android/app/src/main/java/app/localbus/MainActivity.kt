@@ -1056,7 +1056,7 @@ private fun ArrivalRow(arrival: LiveArrival) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
         RouteBadge(arrival.routeName ?: arrival.routeId.toString(), color, 40.dp)
         Column(Modifier.padding(start = 12.dp).weight(1f)) {
-            Text(liveStatus(arrival.status), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(arrivalStatus(arrival), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
             arrival.distanceMeters?.let { Text("${distance(it)} away", style = MaterialTheme.typography.labelSmall, color = muted) }
         }
         Column(horizontalAlignment = Alignment.End) {
@@ -1385,6 +1385,22 @@ private fun isAccessible(value: String): Boolean {
 private fun vehicleAgeMinutes(timestamp: String): Long =
     runCatching { java.time.Duration.between(Instant.parse(timestamp), Instant.now()).toMinutes() }.getOrDefault(Long.MAX_VALUE)
 private fun distance(meters: Double): String = if (meters < 1000) "${meters.roundToInt()} m" else "%.1f km".format(meters / 1000)
+private fun arrivalStatus(arrival: LiveArrival): String {
+    if (arrival.status == "waiting_at_terminal") {
+        // Fixed-schedule routes: when it usually leaves. Others: how long it has waited.
+        arrival.departureAt?.let { at ->
+            runCatching { Instant.parse(at).atZone(ZoneId.systemDefault()).toLocalTime() }.getOrNull()?.let {
+                return "At terminal · usually leaves %02d:%02d".format(it.hour, it.minute)
+            }
+        }
+        arrival.waitingSince?.let { since ->
+            runCatching { java.time.Duration.between(Instant.parse(since), Instant.now()).toMinutes().coerceAtLeast(0) }.getOrNull()?.let {
+                return "At terminal · waiting $it min"
+            }
+        }
+    }
+    return liveStatus(arrival.status)
+}
 private fun liveStatus(status: String): String = when (status) {
     "waiting_at_terminal" -> "Waiting at terminal"
     "arrived_terminal" -> "At terminal"
