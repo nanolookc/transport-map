@@ -573,22 +573,43 @@ private fun RoutesSheet(
     val dark = isSystemInDarkTheme()
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
-    val visibleRoutes = state.snapshot.routes.filter { route ->
+    // Routes selected when the sheet opened are pinned to the top. The set is frozen for the
+    // sheet's lifetime so rows never jump under the finger while toggling.
+    val pinned = remember { state.selectedRoutes }
+    val matching = state.snapshot.routes.filter { route ->
         (!favoritesOnly || route.id in state.favorites) && (query.isBlank() || route.shortName.contains(query, true) || route.longName.contains(query, true))
     }
+    val pinnedRoutes = if (query.isBlank()) matching.filter { it.id in pinned } else emptyList()
+    val otherRoutes = matching.filter { it !in pinnedRoutes }
+    val visibleRoutes = pinnedRoutes + otherRoutes
     Column(Modifier.fillMaxWidth().fillMaxHeight(0.92f).padding(horizontal = 20.dp).padding(bottom = 24.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.defaultMinSize(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Routes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                if (state.selectedRoutes.isNotEmpty()) {
-                    Text("${state.selectedRoutes.size} selected", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
-                }
+
             }
             if (state.selectedRoutes.isNotEmpty()) {
                 TextButton(onClick = viewModel::clearRoutes) {
                     Icon(Icons.Outlined.RestartAlt, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Reset")
+                }
+            }
+        }
+        // Fixed-height tray: it must not appear/disappear and shove the list under the finger.
+        Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(34.dp), contentAlignment = Alignment.CenterStart) {
+            if (state.selectedRoutes.isEmpty()) {
+                Text(
+                    "Tap routes to show only them on the map",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                val selectedList = state.snapshot.routes.filter { it.id in state.selectedRoutes }
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    selectedList.forEach { route ->
+                        SelectedRouteChip(route.shortName, routeUiColor(route.color, dark), onRemove = { viewModel.toggleRoute(route.id) })
+                    }
                 }
             }
         }
@@ -623,7 +644,23 @@ private fun RoutesSheet(
             modifier = Modifier.padding(top = 8.dp),
         )
         LazyColumn(Modifier.weight(1f).padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            items(visibleRoutes, key = { it.id }) { route ->
+            if (pinnedRoutes.isNotEmpty()) {
+                item(key = "h-selected") { ListSectionHeader("Selected") }
+            }
+            items(pinnedRoutes, key = { "p${it.id}" }) { route ->
+                RouteItem(
+                    route = route,
+                    color = routeUiColor(route.color, dark),
+                    selected = route.id in state.selectedRoutes,
+                    favorite = route.id in state.favorites,
+                    onToggle = { viewModel.toggleRoute(route.id) },
+                    onFavorite = { viewModel.toggleFavorite(route.id) },
+                )
+            }
+            if (pinnedRoutes.isNotEmpty() && otherRoutes.isNotEmpty()) {
+                item(key = "h-all") { ListSectionHeader(if (favoritesOnly) "Favourites" else "All routes") }
+            }
+            items(otherRoutes, key = { it.id }) { route ->
                 RouteItem(
                     route = route,
                     color = routeUiColor(route.color, dark),
@@ -641,6 +678,39 @@ private fun RoutesSheet(
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun ListSectionHeader(text: String) {
+    Text(
+        text.uppercase(),
+        Modifier.padding(start = 8.dp, top = 12.dp, bottom = 4.dp),
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = 0.8.sp,
+    )
+}
+
+@Composable
+private fun SelectedRouteChip(label: String, color: Color, onRemove: () -> Unit) {
+    val content = onRouteColor(color)
+    Surface(
+        onClick = onRemove,
+        shape = CircleShape,
+        color = color,
+        contentColor = content,
+        modifier = Modifier.height(34.dp),
+    ) {
+        Row(
+            Modifier.padding(start = 12.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(label, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+            Icon(Icons.Filled.Close, contentDescription = "Remove route $label", Modifier.size(16.dp), tint = content.copy(alpha = 0.8f))
         }
     }
 }

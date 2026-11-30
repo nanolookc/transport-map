@@ -217,8 +217,8 @@ private fun addLayers(style: Style, primary: Int, dark: Boolean, density: Float)
     // Stops shrink at city scale so the network stays readable, and grow when zoomed in.
     style.addLayer(CircleLayer(STOPS_LAYER, STOPS_SOURCE).withProperties(
         circleRadius(Expression.interpolate(Expression.linear(), Expression.zoom(),
-            Expression.stop(11, 1.5f), Expression.stop(13, 2.5f), Expression.stop(14, 3.5f),
-            Expression.stop(15, 4.5f), Expression.stop(16, 5.5f), Expression.stop(17, 7f))),
+            Expression.stop(11, 1.5f), Expression.stop(13, 3f), Expression.stop(14, 4.5f),
+            Expression.stop(15, 6f), Expression.stop(16, 7f), Expression.stop(17, 8.5f))),
         circleColor(paper),
         circleStrokeColor(ink),
         circleStrokeWidth(Expression.interpolate(Expression.linear(), Expression.zoom(),
@@ -228,7 +228,7 @@ private fun addLayers(style: Style, primary: Int, dark: Boolean, density: Float)
             Expression.stop(11, 0.55f), Expression.stop(14, 0.9f))),
     ))
     style.addLayer(CircleLayer(STOPS_SELECTED_LAYER, STOPS_SOURCE).withProperties(
-        circleRadius(9f), circleColor(ink), circleStrokeColor(paper), circleStrokeWidth(3f),
+        circleRadius(10f), circleColor(ink), circleStrokeColor(paper), circleStrokeWidth(3f),
     ).withFilter(Expression.eq(Expression.get("id"), Expression.literal(""))))
     // A generous but visually imperceptible layer makes small stop markers comfortable to tap.
     style.addLayer(CircleLayer(STOPS_HIT_LAYER, STOPS_SOURCE).withProperties(circleRadius(18f), circleColor("#FFFFFF"), circleOpacity(0.01f)))
