@@ -57,11 +57,10 @@ metadata:
 spec:
   replicas: {{ .Values.backend.workerReplicas }}
   revisionHistoryLimit: 2
+  # Exactly one ingest loop may write at a time. A rolling update would run the
+  # old and new worker side by side; Recreate stops the old one first.
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+    type: Recreate
   selector:
     matchLabels: { app: transit-backend-worker }
   template:

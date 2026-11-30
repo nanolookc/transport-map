@@ -16,7 +16,14 @@ import {
   vehicleProgressSamples,
   vehicleSnapshots,
 } from "./db/schema";
-import { db, sqlClient, writeDb, writeSqlClient } from "./db/client";
+import {
+  db,
+  resetWriteClient,
+  sqlClient,
+  writeDb,
+  writeSqlClient,
+} from "./db/client";
+import { IngestTracker, startPollLoop, startWatchdog } from "./ingest-loop";
 
 type Vehicle = {
   id: number;
@@ -182,6 +189,12 @@ if (!TRANSIT_BASE_URL) {
 
 const POLL_DAY_INTERVAL_MS = 15_000;
 const POLL_NIGHT_INTERVAL_MS = 60_000;
+// Deadlines for each awaited ingest step. A silently dead TCP path otherwise
+// keeps a fetch or a Postgres query pending for hours (see ingest-loop.ts).
+const TRANZY_VEHICLES_TIMEOUT_MS = 20_000;
+const TRANZY_STATIC_TIMEOUT_MS = 120_000;
+const INGEST_DB_STAGE_TIMEOUT_MS = 30_000;
+const STARTUP_STAGE_TIMEOUT_MS = 10 * 60_000;
 const DAY_START_HOUR = 6;
 const DAY_END_HOUR = 24;
 const RETENTION_DAYS = 30;
@@ -297,13 +310,19 @@ const getPollIntervalMs = (now = new Date()) => {
   return POLL_NIGHT_INTERVAL_MS;
 };
 
-const fetchJson = async <T>(path: string) => {
+const fetchJson = async <T>(
+  path: string,
+  { timeoutMs, signal }: { timeoutMs: number; signal?: AbortSignal },
+) => {
   if (!TRANSIT_BASE_URL) {
     throw new Error("Missing TRANSIT_API_BASE_URL");
   }
+  const deadline = AbortSignal.timeout(timeoutMs);
+  // The signal also covers reading the body, which can stall on its own.
   const response = await fetch(`${TRANSIT_BASE_URL}/${path}`, {
     method: "GET",
     headers,
+    signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
   if (!response.ok) {
     throw new Error(`Transit API error ${path}: ${response.status}`);
@@ -373,11 +392,11 @@ const refreshStaticData = async (progress?: StaticRefreshProgress): Promise<Stat
   if (progress) progress.phase = "fetching upstream data";
   const [routesData, tripsData, stopsData, stopTimesData, shapesData] =
     await Promise.all([
-      fetchJson<Route[]>("routes"),
-      fetchJson<Trip[]>("trips"),
-      fetchJson<Stop[]>("stops"),
-      fetchJson<StopTime[]>("stop_times"),
-      fetchJson<ShapePoint[]>("shapes"),
+      fetchJson<Route[]>("routes", { timeoutMs: TRANZY_STATIC_TIMEOUT_MS }),
+      fetchJson<Trip[]>("trips", { timeoutMs: TRANZY_STATIC_TIMEOUT_MS }),
+      fetchJson<Stop[]>("stops", { timeoutMs: TRANZY_STATIC_TIMEOUT_MS }),
+      fetchJson<StopTime[]>("stop_times", { timeoutMs: TRANZY_STATIC_TIMEOUT_MS }),
+      fetchJson<ShapePoint[]>("shapes", { timeoutMs: TRANZY_STATIC_TIMEOUT_MS }),
     ]);
 
   if (progress) progress.phase = "replacing static data";
@@ -1349,9 +1368,27 @@ const recordStopVisits = async (fetchedAt: Date, vehicles: Vehicle[]) => {
   await chunkedInsert(writeDb, stopVisits, events);
 };
 
-const pollVehicles = async () => {
+const ingestTracker = new IngestTracker();
+
+const dbStage = <T>(tracker: IngestTracker, name: string, run: () => Promise<T>) =>
+  tracker.stage(
+    name,
+    { timeoutMs: INGEST_DB_STAGE_TIMEOUT_MS, cancel: resetWriteClient },
+    run,
+  );
+
+const pollVehicles = async (tracker: IngestTracker) => {
   const fetchedAt = new Date();
-  const vehicles = (await fetchJson<Vehicle[]>("vehicles")).map((vehicle) => ({
+  const raw = await tracker.stage(
+    "fetch-vehicles",
+    { timeoutMs: TRANZY_VEHICLES_TIMEOUT_MS },
+    (signal) =>
+      fetchJson<Vehicle[]>("vehicles", {
+        timeoutMs: TRANZY_VEHICLES_TIMEOUT_MS,
+        signal,
+      }),
+  );
+  const vehicles = raw.map((vehicle) => ({
     ...vehicle,
     ...normalizeVehiclePosition(vehicle.latitude, vehicle.longitude),
   }));
@@ -1373,26 +1410,31 @@ const pollVehicles = async () => {
   });
   latestVehiclesFetchedAt = fetchedAt;
   const liveStates = updateLiveVehicleStates(fetchedAt, latestVehiclesCache);
-  await storeVehicleSnapshots(fetchedAt, vehicles);
-  await persistLiveStateSnapshot(liveStates);
-  await upsertRouteDailyStats(fetchedAt, vehicles);
-  await recordStopVisits(fetchedAt, vehicles);
+  await dbStage(tracker, "write-snapshots", () =>
+    storeVehicleSnapshots(fetchedAt, vehicles),
+  );
+  await dbStage(tracker, "write-live-states", () =>
+    persistLiveStateSnapshot(liveStates),
+  );
+  await dbStage(tracker, "write-route-stats", () =>
+    upsertRouteDailyStats(fetchedAt, vehicles),
+  );
+  await dbStage(tracker, "write-stop-visits", () =>
+    recordStopVisits(fetchedAt, vehicles),
+  );
+  markDbSuccess();
 };
 
-const scheduleLoop = () => {
-  const run = async () => {
-    try {
-      await pollVehicles();
-    } catch (error) {
-      markDbError(error);
-      console.error("Vehicle poll failed", error);
-    } finally {
-      const interval = getPollIntervalMs();
-      setTimeout(run, interval);
-    }
-  };
-  run();
-};
+const scheduleLoop = () =>
+  startPollLoop({
+    tracker: ingestTracker,
+    intervalMs: () => getPollIntervalMs(),
+    cycle: (tracker) =>
+      pollVehicles(tracker).catch((error) => {
+        markDbError(error);
+        throw error;
+      }),
+  });
 
 const scheduleDailyCleanup = () => {
   const run = async () => {
@@ -2116,6 +2158,7 @@ const app = new Elysia()
       lastDbErrorAt: lastDbErrorAt?.toISOString() ?? null,
       lastDbErrorMessage,
       lastDbSuccessAt: lastDbSuccessAt?.toISOString() ?? null,
+      ...(INGEST_ENABLED ? { ingest: ingestTracker.snapshot() } : {}),
     };
   })
   .get("/api/proxy/:resource", async ({ params }) => {
@@ -2163,7 +2206,7 @@ const app = new Elysia()
       }
       return Response.json({ fetchedAt: null, vehicles: [] });
     }
-    const data = await fetchJson(resource);
+    const data = await fetchJson(resource, { timeoutMs: TRANZY_STATIC_TIMEOUT_MS });
     return Response.json(data);
   })
   .get("/api/analytics/route/:routeId", async ({ params }) => {
@@ -2442,19 +2485,23 @@ app.listen(port);
 console.log(`Backend listening on http://localhost:${port}`);
 
 if (INGEST_ENABLED) {
-  await runStaticRefresh("startup");
-  await ensureStaticCachesLoaded().catch((error) => {
-    markDbError(error);
-    console.error("Static cache load failed", error);
+  // Covers startup too: a hang here would otherwise leave a pod that answers
+  // health checks but never starts polling.
+  startWatchdog({
+    tracker: ingestTracker,
+    onFatal: () => process.exit(1),
   });
-  await loadRecentProgressSamples().catch((error) => {
-    markDbError(error);
-    console.error("Progress sample load failed", error);
-  });
-  await ensureSegmentStatsLoaded().catch((error) => {
-    markDbError(error);
-    console.error("Segment stats cache load failed", error);
-  });
+  const startupStage = (name: string, run: () => Promise<unknown>) =>
+    ingestTracker
+      .stage(name, { timeoutMs: STARTUP_STAGE_TIMEOUT_MS }, run)
+      .catch((error) => {
+        markDbError(error);
+        console.error(`Startup stage ${name} failed`, error);
+      });
+  await startupStage("startup:static-refresh", () => runStaticRefresh("startup"));
+  await startupStage("startup:static-caches", () => ensureStaticCachesLoaded());
+  await startupStage("startup:progress-samples", () => loadRecentProgressSamples());
+  await startupStage("startup:segment-stats", () => ensureSegmentStatsLoaded());
   scheduleLoop();
   scheduleStaticRefresh();
   scheduleSegmentStatsRefresh();
