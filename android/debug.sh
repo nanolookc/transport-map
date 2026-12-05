@@ -40,4 +40,4 @@ fi
 
 adb install -r "$apk_path"
 echo
-echo "Installed Transport Map (uk.hrebeni.transit)."
+echo "Installed Transport Map (uk.hrebeni.iasitransport)."

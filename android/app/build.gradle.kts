@@ -8,7 +8,7 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        applicationId = "uk.hrebeni.transit"
+        applicationId = "uk.hrebeni.iasitransport"
         minSdk = 27
         targetSdk = 37
         versionCode = 1
@@ -24,6 +24,31 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    val transitKeystorePath = System.getenv("TRANSIT_KEYSTORE_PATH")
+    val transitKeystorePassword = System.getenv("TRANSIT_KEYSTORE_PASSWORD")
+    val transitKeyAlias = System.getenv("TRANSIT_KEY_ALIAS")
+    val transitKeyPassword = System.getenv("TRANSIT_KEY_PASSWORD")
+    if (
+        transitKeystorePath != null &&
+        transitKeystorePassword != null &&
+        transitKeyAlias != null &&
+        transitKeyPassword != null
+    ) {
+        signingConfigs {
+            create("transitRelease") {
+                storeFile = file(transitKeystorePath)
+                storePassword = transitKeystorePassword
+                keyAlias = transitKeyAlias
+                keyPassword = transitKeyPassword
+            }
+        }
+        buildTypes {
+            getByName("release") {
+                signingConfig = signingConfigs.getByName("transitRelease")
+            }
+        }
     }
 }
 
