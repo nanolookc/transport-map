@@ -11,7 +11,7 @@ android {
         applicationId = "uk.hrebeni.iasitransport"
         minSdk = 27
         targetSdk = 37
-        versionCode = 1
+        versionCode = 2
         versionName = "0.1.0"
         buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://transit.hrebeni.uk\"")
     }
