@@ -124,6 +124,7 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -571,6 +572,7 @@ private fun RoutesSheet(
     onSearchFocus: () -> Unit,
 ) {
     val dark = isSystemInDarkTheme()
+    val uriHandler = LocalUriHandler.current
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
     // Routes selected when the sheet opened are pinned to the top. The set is frozen for the
@@ -587,6 +589,9 @@ private fun RoutesSheet(
             Column(Modifier.weight(1f)) {
                 Text("Routes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
 
+            }
+            TextButton(onClick = { uriHandler.openUri("https://hrebeni.uk/transport-privacy.html") }) {
+                Text("Privacy")
             }
             if (state.selectedRoutes.isNotEmpty()) {
                 TextButton(onClick = viewModel::clearRoutes) {

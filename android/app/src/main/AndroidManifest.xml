@@ -8,6 +8,8 @@
         android:name="uk.hrebeni.transit.TransportApplication"
         android:allowBackup="true"
         android:enableOnBackInvokedCallback="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:label="Transport Map"
         android:supportsRtl="true"
         android:theme="@style/Theme.TransportMap"
