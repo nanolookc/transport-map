@@ -3,19 +3,22 @@ set -euo pipefail
 
 # Builds a release Android App Bundle signed with the Transit upload key from the
 # system keyring. With --publish-internal it uploads the bundle to the Google
-# Play Internal testing track. While the app is still a draft in Play Console,
+# Play Internal testing track, with --publish-closed to Closed testing (alpha). While the app is still a draft in Play Console,
 # Google accepts only draft releases; the script then creates one and says so.
 
 project_dir="$(cd "$(dirname "$0")" && pwd)"
 step_wrapper="$project_dir/../../step/gradlew"
 package_name="uk.hrebeni.iasitransport"
 publish=false
+track="internal"
+track_label="Internal testing"
 
 case "${1:-}" in
     "") ;;
     --publish-internal) publish=true ;;
-    -h|--help) echo "Usage: $0 [--publish-internal]"; exit 0 ;;
-    *) echo "Usage: $0 [--publish-internal]" >&2; exit 2 ;;
+    --publish-closed) publish=true; track="alpha"; track_label="Closed testing" ;;
+    -h|--help) echo "Usage: $0 [--publish-internal | --publish-closed]"; exit 0 ;;
+    *) echo "Usage: $0 [--publish-internal | --publish-closed]" >&2; exit 2 ;;
 esac
 
 export TRANSIT_KEYSTORE_PATH="${TRANSIT_KEYSTORE_PATH:-$HOME/.android/transit-release.jks}"
@@ -80,34 +83,38 @@ play_request() {
 }
 
 echo
-echo "Publishing to Google Play Internal testing..."
+echo "Publishing to Google Play $track_label..."
 edit_id="$(play_request --request POST --header 'Content-Type: application/json' --data '{}' "$api/edits" | jq -er '.id')"
 version_code="$(play_request --max-time 600 --request POST --header 'Content-Type: application/octet-stream' \
     --data-binary "@$bundle_path" "$upload_api/edits/$edit_id/bundles?uploadType=media" | jq -er '.versionCode | tostring')"
 
 release_notes="${PLAY_RELEASE_NOTES:-Bug fixes and improvements.}"
 track_payload() {
-    jq -cn --arg code "$version_code" --arg notes "$release_notes" --arg status "$1" \
-        '{track: "internal", releases: [{versionCodes: [$code], status: $status, releaseNotes: [{language: "en-US", text: $notes}]}]}'
+    jq -cn --arg track "$track" --arg code "$version_code" --arg notes "$release_notes" --arg status "$1" \
+        '{track: $track, releases: [{versionCodes: [$code], status: $status, releaseNotes: [{language: "en-US", text: $notes}]}]}'
+}
+
+# A draft app accepts only draft releases. Google reports this either on the
+# track update or only on commit, so fall back to draft at either step.
+put_track_and_commit() {
+    play_request --request PUT --header 'Content-Type: application/json' \
+        --data "$(track_payload "$1")" "$api/edits/$edit_id/tracks/$track" >/dev/null &&
+        play_request --request POST "$api/edits/$edit_id:commit" >/dev/null
 }
 
 status="completed"
-if ! error_output="$(play_request --request PUT --header 'Content-Type: application/json' \
-        --data "$(track_payload completed)" "$api/edits/$edit_id/tracks/internal" 2>&1 >/dev/null)"; then
+if ! error_output="$(put_track_and_commit completed 2>&1)"; then
     if grep -qi 'draft app' <<< "$error_output"; then
         status="draft"
-        play_request --request PUT --header 'Content-Type: application/json' \
-            --data "$(track_payload draft)" "$api/edits/$edit_id/tracks/internal" >/dev/null
+        put_track_and_commit draft
     else
         echo "$error_output" >&2
         exit 1
     fi
 fi
-
-play_request --request POST "$api/edits/$edit_id:commit" >/dev/null
 if [[ "$status" == "draft" ]]; then
-    echo "Uploaded version code $version_code to Internal testing as a DRAFT release."
+    echo "Uploaded version code $version_code to $track_label as a DRAFT release."
     echo "The app is still a draft in Play Console: finish its setup there and roll the release out."
 else
-    echo "Published version code $version_code to Google Play Internal testing."
+    echo "Published version code $version_code to Google Play $track_label."
 fi
