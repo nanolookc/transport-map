@@ -47,7 +47,7 @@ jobs:
           repository: nanolook-org/cluster
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.CLUSTER_REPO_TOKEN }}
+          ssh-key: ${{ secrets.CLUSTER_REPO_SSH_KEY }}
           path: cluster
 
       - name: Update cluster values
