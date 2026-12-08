@@ -601,6 +601,17 @@ private fun RoutesSheet(
                 }
             }
         }
+        // Google Play Misleading Claims policy: state non-official status and link the official sources.
+        Text(
+            "Unofficial app. Not affiliated with CTP Iași, Primăria Iași or any government entity. " +
+                "Schedules and vehicle positions come from public open data and may be inaccurate.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { uriHandler.openUri("https://www.sctpiasi.ro") }) { Text("Source: CTP Iași") }
+            TextButton(onClick = { uriHandler.openUri("https://tranzy.ai") }) { Text("Data: Tranzy") }
+        }
         // Fixed-height tray: it must not appear/disappear and shove the list under the finger.
         Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(34.dp), contentAlignment = Alignment.CenterStart) {
             if (state.selectedRoutes.isEmpty()) {

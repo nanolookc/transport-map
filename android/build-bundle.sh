@@ -99,7 +99,22 @@ track_payload() {
 put_track_and_commit() {
     play_request --request PUT --header 'Content-Type: application/json' \
         --data "$(track_payload "$1")" "$api/edits/$edit_id/tracks/$track" >/dev/null &&
-        play_request --request POST "$api/edits/$edit_id:commit" >/dev/null
+        commit_edit
+}
+
+# When the app has rejected or pending changes, Google refuses to auto-submit
+# for review; commit anyway and leave "Send for review" to Play Console.
+commit_edit() {
+    local err
+    if ! err="$(play_request --request POST "$api/edits/$edit_id:commit" 2>&1 >/dev/null)"; then
+        if grep -q 'changesNotSentForReview' <<< "$err"; then
+            touch "$key_dir/not-sent-for-review"
+            play_request --request POST "$api/edits/$edit_id:commit?changesNotSentForReview=true" >/dev/null
+        else
+            echo "$err" >&2
+            return 1
+        fi
+    fi
 }
 
 status="completed"
@@ -117,4 +132,7 @@ if [[ "$status" == "draft" ]]; then
     echo "The app is still a draft in Play Console: finish its setup there and roll the release out."
 else
     echo "Published version code $version_code to Google Play $track_label."
+fi
+if [[ -e "$key_dir/not-sent-for-review" ]]; then
+    echo "Changes were NOT sent for review automatically: open Play Console → Publishing overview → Send for review."
 fi
