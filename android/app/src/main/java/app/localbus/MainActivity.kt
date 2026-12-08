@@ -575,6 +575,27 @@ private fun RoutesSheet(
     val uriHandler = LocalUriHandler.current
     var query by remember { mutableStateOf("") }
     var favoritesOnly by remember { mutableStateOf(false) }
+    var showAbout by remember { mutableStateOf(false) }
+    if (showAbout) {
+        AlertDialog(
+            onDismissRequest = { showAbout = false },
+            confirmButton = { TextButton(onClick = { showAbout = false }) { Text("Close") } },
+            title = { Text("About") },
+            text = {
+                Column {
+                    Text(
+                        "Iași Transport is an unofficial, independent app. It is not affiliated with, endorsed by " +
+                            "or representing CTP Iași, Primăria Municipiului Iași or any government entity.\n\n" +
+                            "Routes, schedules and vehicle positions come from public open data and may be inaccurate. " +
+                            "For official information, use the sources below.",
+                    )
+                    TextButton(onClick = { uriHandler.openUri("https://www.sctpiasi.ro") }) { Text("CTP Iași — sctpiasi.ro") }
+                    TextButton(onClick = { uriHandler.openUri("https://tranzy.ai") }) { Text("Open data — tranzy.ai") }
+                    TextButton(onClick = { uriHandler.openUri("https://hrebeni.uk/transport-privacy.html") }) { Text("Privacy policy") }
+                }
+            },
+        )
+    }
     // Routes selected when the sheet opened are pinned to the top. The set is frozen for the
     // sheet's lifetime so rows never jump under the finger while toggling.
     val pinned = remember { state.selectedRoutes }
@@ -588,10 +609,16 @@ private fun RoutesSheet(
         Row(Modifier.defaultMinSize(minHeight = 48.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Routes", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-
+                // Google Play Misleading Claims policy: non-official status must be easy to see.
+                Text(
+                    "Unofficial · not affiliated with CTP Iași",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
             }
-            TextButton(onClick = { uriHandler.openUri("https://hrebeni.uk/transport-privacy.html") }) {
-                Text("Privacy")
+            TextButton(onClick = { showAbout = true }) {
+                Text("About")
             }
             if (state.selectedRoutes.isNotEmpty()) {
                 TextButton(onClick = viewModel::clearRoutes) {
@@ -600,17 +627,6 @@ private fun RoutesSheet(
                     Text("Reset")
                 }
             }
-        }
-        // Google Play Misleading Claims policy: state non-official status and link the official sources.
-        Text(
-            "Unofficial app. Not affiliated with CTP Iași, Primăria Iași or any government entity. " +
-                "Schedules and vehicle positions come from public open data and may be inaccurate.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-            TextButton(onClick = { uriHandler.openUri("https://www.sctpiasi.ro") }) { Text("Source: CTP Iași") }
-            TextButton(onClick = { uriHandler.openUri("https://tranzy.ai") }) { Text("Data: Tranzy") }
         }
         // Fixed-height tray: it must not appear/disappear and shove the list under the finger.
         Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(34.dp), contentAlignment = Alignment.CenterStart) {
