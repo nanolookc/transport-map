@@ -39,7 +39,6 @@ import {
 } from "@/components/ui/drawer";
 import StopPanel from "@/components/stop.vue";
 import RouteList from "@/components/RouteList.vue";
-import DirectionFilter from "@/components/DirectionFilter.vue";
 
 declare global {
     interface Window {
@@ -1870,17 +1869,9 @@ onBeforeUnmount(() => {
             class="relative z-10 hidden h-full w-[340px] shrink-0 flex-col border-r border-sidebar-border bg-sidebar md:flex xl:w-[380px]"
         >
             <header class="flex items-center gap-3 px-5 pt-5 pb-4">
-                <div
-                    class="grid size-10 shrink-0 place-items-center rounded-xl bg-primary text-primary-foreground shadow-sm"
-                >
-                    <BusFront class="size-5" />
-                </div>
                 <div class="min-w-0 flex-1">
-                    <div class="text-[15px] font-semibold tracking-tight">
-                        Transport
-                    </div>
                     <div
-                        class="tabular mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground"
+                        class="tabular flex items-center gap-1.5 text-xs text-muted-foreground"
                         :title="errorMessage ?? `Updated ${lastFetchLabel}`"
                     >
                         <span
@@ -1931,10 +1922,6 @@ onBeforeUnmount(() => {
                         class="h-10 rounded-xl border-transparent bg-muted pl-9 text-sm shadow-none focus-visible:border-ring focus-visible:bg-background"
                     />
                 </div>
-                <DirectionFilter
-                    :direction-filter="directionFilter"
-                    @change="directionFilter = $event"
-                />
             </div>
 
             <div
@@ -2417,11 +2404,6 @@ onBeforeUnmount(() => {
                                 class="h-11 rounded-xl border-transparent bg-muted pl-9 text-base shadow-none focus-visible:bg-background"
                             />
                         </div>
-                        <DirectionFilter
-                            class="mt-3"
-                            :direction-filter="directionFilter"
-                            @change="directionFilter = $event"
-                        />
                     </DrawerHeader>
                     <div class="themed-scroll min-h-0 flex-1 overflow-y-auto px-2 pb-6">
                         <RouteList

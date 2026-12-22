@@ -18,7 +18,7 @@
   trip from route + position + direction of travel.
 
 ## Android
-- Direction filter ("Both ways / Way / Roundway") was removed: raw GTFS
+- Direction filter ("Both ways / Way / Roundway") was removed on Android and web: raw GTFS
   `direction_id` meant nothing to riders. Maybe bring it back for a single
   selected route, labelled by the real terminals ("→ Tătărași" / "→ Copou",
   from `trip_headsign`).
