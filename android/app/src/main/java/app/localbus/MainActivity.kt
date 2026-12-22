@@ -678,12 +678,6 @@ private fun RoutesSheet(
             onSelect = { favoritesOnly = it == 1 },
             modifier = Modifier.padding(top = 10.dp),
         )
-        SegmentedControl(
-            labels = listOf("Both ways", "Way", "Roundway"),
-            selectedIndex = when (state.direction) { 0 -> 1; 1 -> 2; else -> 0 },
-            onSelect = { viewModel.setDirection(when (it) { 1 -> 0; 2 -> 1; else -> null }) },
-            modifier = Modifier.padding(top = 8.dp),
-        )
         LazyColumn(Modifier.weight(1f).padding(top = 10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             if (pinnedRoutes.isNotEmpty()) {
                 item(key = "h-selected") { ListSectionHeader("Selected") }

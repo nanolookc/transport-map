@@ -16,3 +16,9 @@
   the gap to the previous departure.
 - Vehicles without `trip_id` (~37 at a sample) get no ETA. Could infer the
   trip from route + position + direction of travel.
+
+## Android
+- Direction filter ("Both ways / Way / Roundway") was removed: raw GTFS
+  `direction_id` meant nothing to riders. Maybe bring it back for a single
+  selected route, labelled by the real terminals ("→ Tătărași" / "→ Copou",
+  from `trip_headsign`).
