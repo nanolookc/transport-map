@@ -22,6 +22,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -342,10 +343,9 @@ private fun LocationAction(onClick: () -> Unit, modifier: Modifier = Modifier) {
         onClick = onClick,
         modifier = modifier.size(60.dp),
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = mapButtonColor(),
         contentColor = MaterialTheme.colorScheme.onSurface,
         shadowElevation = 6.dp,
-        tonalElevation = 2.dp,
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(Icons.Outlined.MyLocation, contentDescription = "Show my location", Modifier.size(22.dp))
@@ -402,6 +402,11 @@ private enum class Panel { ROUTES }
 
 private val FavoriteAmber = Color(0xFFF5B52E)
 
+/** Floating map buttons: plain white in light theme (like Google Maps), tonal surface in dark. */
+@Composable
+private fun mapButtonColor(): Color =
+    if (isSystemInDarkTheme()) MaterialTheme.colorScheme.surfaceContainerHigh else Color.White
+
 @Composable
 private fun FavoritesStrip(
     state: TransitUiState,
@@ -420,7 +425,7 @@ private fun FavoritesStrip(
         Surface(
             onClick = onAll,
             shape = CircleShape,
-            color = if (allActive) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+            color = if (allActive) MaterialTheme.colorScheme.secondaryContainer else mapButtonColor(),
             shadowElevation = 4.dp,
             modifier = Modifier.size(40.dp),
         ) {
@@ -436,7 +441,7 @@ private fun FavoritesStrip(
             Surface(
                 onClick = { onRoute(id) },
                 shape = CircleShape,
-                color = if (active) color else MaterialTheme.colorScheme.surfaceContainerHigh,
+                color = if (active) color else mapButtonColor(),
                 contentColor = if (active) onRouteColor(color) else MaterialTheme.colorScheme.onSurface,
                 shadowElevation = 4.dp,
                 modifier = Modifier.height(40.dp),
@@ -589,9 +594,19 @@ private fun RoutesSheet(
                             "Routes, schedules and vehicle positions come from public open data and may be inaccurate. " +
                             "For official information, use the sources below.",
                     )
-                    TextButton(onClick = { uriHandler.openUri("https://www.sctpiasi.ro") }) { Text("CTP Iași — sctpiasi.ro") }
-                    TextButton(onClick = { uriHandler.openUri("https://tranzy.ai") }) { Text("Open data — tranzy.ai") }
-                    TextButton(onClick = { uriHandler.openUri("https://hrebeni.uk/transport-privacy.html") }) { Text("Privacy policy") }
+                    Spacer(Modifier.height(12.dp))
+                    listOf(
+                        "CTP Iași — sctpiasi.ro" to "https://www.sctpiasi.ro",
+                        "Open data — tranzy.ai" to "https://tranzy.ai",
+                        "Privacy policy" to "https://hrebeni.uk/transport-privacy.html",
+                    ).forEach { (label, url) ->
+                        Text(
+                            label,
+                            color = MaterialTheme.colorScheme.primary,
+                            textDecoration = TextDecoration.Underline,
+                            modifier = Modifier.clickable { uriHandler.openUri(url) }.padding(vertical = 6.dp),
+                        )
+                    }
                 }
             },
         )
@@ -630,13 +645,7 @@ private fun RoutesSheet(
         }
         // Fixed-height tray: it must not appear/disappear and shove the list under the finger.
         Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(34.dp), contentAlignment = Alignment.CenterStart) {
-            if (state.selectedRoutes.isEmpty()) {
-                Text(
-                    "Tap routes to show only them on the map",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
+            if (state.selectedRoutes.isNotEmpty()) {
                 val selectedList = state.snapshot.routes.filter { it.id in state.selectedRoutes }
                 Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     selectedList.forEach { route ->
