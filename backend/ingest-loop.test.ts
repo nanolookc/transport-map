@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   IngestTracker,
   StageTimeoutError,
+  UPSTREAM_ERROR_AFTER,
+  UpstreamError,
   startPollLoop,
   startWatchdog,
 } from "./ingest-loop";
@@ -161,6 +163,58 @@ describe.skipIf(!dbReachable)("hung Postgres write", () => {
     const rows = await write("write-after");
     expect(rows).toBeTruthy();
     expect(tracker.timeouts).toBe(1);
+  });
+});
+
+describe("poll failure logging", () => {
+  const collect = async (failure: () => Error, count: number) => {
+    const lines: { level: "warn" | "error"; args: unknown[] }[] = [];
+    const log = {
+      info: () => {},
+      warn: (...args: unknown[]) => void lines.push({ level: "warn", args }),
+      error: (...args: unknown[]) => void lines.push({ level: "error", args }),
+    };
+    const stop = startPollLoop({
+      tracker: new IngestTracker(undefined, 1_000, quiet),
+      log,
+      intervalMs: () => 1,
+      cycle: (t) =>
+        t.stage("fetch-vehicles", { timeoutMs: 1_000 }, () => Promise.reject(failure())),
+    });
+    await waitFor(() => lines.length >= count);
+    stop();
+    for (const { args } of lines) {
+      expect(args).toHaveLength(1);
+      expect(args[0]).not.toContain("\n");
+    }
+    return lines.map(({ level, args }) => ({ level, text: String(args[0]) }));
+  };
+
+  test("upstream failures warn first, then become errors", async () => {
+    const lines = await collect(
+      () => new UpstreamError(new Error("Transit API vehicles returned 502")),
+      UPSTREAM_ERROR_AFTER,
+    );
+    for (const line of lines.slice(0, UPSTREAM_ERROR_AFTER - 1)) {
+      expect(line.level).toBe("warn");
+      expect(line.text).toContain("returned 502");
+      // What the Grafana alert matches.
+      expect(line.text).not.toMatch(/\berror\b/i);
+    }
+    const escalated = lines[UPSTREAM_ERROR_AFTER - 1]!;
+    expect(escalated.level).toBe("error");
+    expect(escalated.text).toMatch(/\berror\b/i);
+  });
+
+  test("unexpected failures are errors at once, with cause and stack", async () => {
+    const [line] = await collect(
+      () => new Error("Failed query:\ninsert", { cause: new Error("Connection closed") }),
+      1,
+    );
+    expect(line!.level).toBe("error");
+    expect(line!.text).toMatch(/\berror\b/i);
+    expect(line!.text).toContain("Connection closed");
+    expect(line!.text).toContain("ingest-loop.test.ts");
   });
 });
 

@@ -25,6 +25,56 @@ export class StageTimeoutError extends Error {
   }
 }
 
+/** The transit API failed or did not answer: outside our control, usually brief. */
+export class UpstreamError extends Error {
+  constructor(cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "UpstreamError";
+  }
+}
+
+/** Upstream failures in a row (about 2 min by day) before they log as errors. */
+export const UPSTREAM_ERROR_AFTER = 8;
+
+const oneLine = (value: string, max: number) =>
+  JSON.stringify(value.replace(/\s+/g, " ").trim().slice(0, max));
+
+/**
+ * One line per failed cycle. The Grafana alert counts log lines containing the
+ * word "error", and printing an Error object spreads it over several of them
+ * (Bun adds a source excerpt).
+ */
+const logPollFailure = (
+  log: Pick<Console, "warn" | "error">,
+  tracker: IngestTracker,
+  error: unknown,
+) => {
+  const message = error instanceof Error ? error.message : String(error);
+  const summary =
+    `cycle=${tracker.cycle} stage=${tracker.lastErrorStage} ` +
+    `failures=${tracker.consecutiveFailures} reason=${oneLine(message, 300)}`;
+  if (error instanceof UpstreamError) {
+    if (tracker.consecutiveFailures < UPSTREAM_ERROR_AFTER) {
+      log.warn(`Vehicle poll failed ${summary}`);
+    } else {
+      log.error(`Error: vehicle poll failed ${summary}`);
+    }
+    return;
+  }
+  // Unexpected: keep the cause (database errors hide the real one there) and stack.
+  const cause =
+    error instanceof Error && error.cause !== undefined
+      ? ` cause=${oneLine(String(error.cause), 300)}`
+      : "";
+  const frames =
+    error instanceof Error
+      ? (error.stack ?? "").split("\n").filter((line) => /^\s*at /.test(line))
+      : [];
+  log.error(
+    `Error: vehicle poll failed ${summary}${cause} stack=${oneLine(frames.join(" "), 1_500)}`,
+  );
+};
+
 export type StageOptions = {
   timeoutMs: number;
   /** Make the timed-out operation settle (abort, close the pool). */
@@ -275,12 +325,7 @@ export const startPollLoop = (options: PollLoopOptions) => {
       tracker.endCycle();
     } catch (error) {
       tracker.endCycle(error);
-      log.error("Vehicle poll failed", {
-        cycle: tracker.cycle,
-        stage: tracker.lastErrorStage,
-        consecutiveFailures: tracker.consecutiveFailures,
-        error,
-      });
+      logPollFailure(log, tracker, error);
     }
     if (stopped) return;
     const delay = intervalMs();

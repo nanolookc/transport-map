@@ -29,7 +29,12 @@ import {
   writeDb,
   writeSqlClient,
 } from "./db/client";
-import { IngestTracker, startPollLoop, startWatchdog } from "./ingest-loop";
+import {
+  IngestTracker,
+  startPollLoop,
+  startWatchdog,
+  UpstreamError,
+} from "./ingest-loop";
 import { advanceStopPasses, type StopPassAnchor } from "./stop-passes";
 
 type Vehicle = {
@@ -350,7 +355,7 @@ const fetchJson = async <T>(
     signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
   });
   if (!response.ok) {
-    throw new Error(`Transit API error ${path}: ${response.status}`);
+    throw new Error(`Transit API ${path} returned ${response.status}`);
   }
   return (await response.json()) as T;
 };
@@ -1507,7 +1512,9 @@ const pollVehicles = async (tracker: IngestTracker) => {
         timeoutMs: TRANZY_VEHICLES_TIMEOUT_MS,
         signal,
       }),
-  );
+  ).catch((error) => {
+    throw new UpstreamError(error);
+  });
   const vehicles = raw.map((vehicle) => ({
     ...vehicle,
     ...normalizeVehiclePosition(vehicle.latitude, vehicle.longitude),
